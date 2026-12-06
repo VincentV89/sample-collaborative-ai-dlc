@@ -47,6 +47,18 @@ variable "docker_build_args" {
   sensitive   = true
 }
 
+variable "os_packages_epoch" {
+  description = "Set to a new value to rebuild the image with current OS packages (see the root variable). Empty rebuilds only when the image sources change."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9._:-]{0,64}$", var.os_packages_epoch))
+    error_message = "os_packages_epoch must be at most 64 letters, digits, dots, underscores, colons or hyphens."
+  }
+}
+
 variable "neptune_endpoint" {
   description = "Neptune cluster endpoint"
   type        = string
@@ -107,6 +119,12 @@ variable "aidlc_repo_ref" {
   type        = string
 }
 
+variable "lane_sync_policy" {
+  description = "Initial platform lane sync policy (\"none\" or \"before-stage\"); the Admin UI manages it afterwards"
+  type        = string
+  default     = "none"
+}
+
 variable "bedrock_model" {
   description = "Default Bedrock inference profile id for stage agents"
   type        = string
@@ -115,6 +133,24 @@ variable "bedrock_model" {
 variable "bedrock_region" {
   description = "AWS region the agent CLIs send Bedrock inference to (BEDROCK_REGION)"
   type        = string
+}
+
+variable "bedrock_gateway_url" {
+  description = "Bedrock gateway the agent CLIs send API-key inference to (BEDROCK_GATEWAY_URL). Empty sends it to Amazon Bedrock"
+  type        = string
+  default     = ""
+}
+
+variable "bedrock_gateway_disable_content_type_guard" {
+  description = "Skip Claude Code's Content-Type check on streams from the Bedrock gateway"
+  type        = bool
+  default     = false
+}
+
+variable "bedrock_model_aliases" {
+  description = "Bedrock model ids for the opus, sonnet and haiku aliases (AIDLC_MODEL_ALIASES). Empty keeps the runtime's built-in targets"
+  type        = map(string)
+  default     = {}
 }
 
 variable "kiro_model" {
@@ -167,9 +203,21 @@ variable "vpc_id" {
 }
 
 variable "vpc_cidr" {
-  description = "CIDR of the VPC, used to carve dedicated AgentCore subnets. Required when network_mode = VPC."
+  description = "CIDR of the VPC, used to carve dedicated AgentCore subnets (unless subnet_ids is set) and for in-VPC security group rules. Required when network_mode = VPC."
   type        = string
   default     = ""
+}
+
+variable "vpc_cidr_blocks" {
+  description = "All CIDRs of the VPC, including secondary ones, for in-VPC security group rules. Empty = vpc_cidr only."
+  type        = list(string)
+  default     = []
+}
+
+variable "subnet_ids" {
+  description = "Existing private subnets for the runtime ENIs, instead of dedicated subnets carved from vpc_cidr. Up to 2 in AgentCore-supported AZs are used; they need internet egress. Empty = carve dedicated subnets."
+  type        = list(string)
+  default     = []
 }
 
 variable "private_route_table_ids" {
@@ -233,4 +281,167 @@ variable "aws_test_role_arns" {
     condition     = alltrue([for arn in var.aws_test_role_arns : can(regex("^arn:aws(-us-gov|-cn)?:iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@/-]+$", arn))])
     error_message = "List exact IAM role ARNs without wildcard characters."
   }
+}
+
+variable "enable_native_workspace_storage" {
+  description = "Create the EFS file system for native intent workspaces and mount it on the core runtime at /mnt/aidlc (requires network_mode = VPC). Setting it back to false deletes the file system with every workspace on it, and new sessions of the runtime fail while that apply runs"
+  type        = bool
+  default     = false
+}
+
+variable "enable_engine_data" {
+  description = "Route the engine's process state, knowledge graph, catalog, blob and realtime calls through the grant-verifying engine-data Lambda, and its credential/secret and source-control review calls through the credential broker and the source-control runtime alias (requires enable_mcp_gateway)"
+  type        = bool
+  default     = false
+}
+
+variable "mcp_gateway_custom_targets" {
+  description = <<-EOT
+    Customer MCP servers served behind the AgentCore Gateway as remote MCP targets (requires enable_mcp_gateway). The map key is the Gateway target name: agents see its tools as <name>___<tool>, and the allow rules below refer to it, so treat it as immutable; renaming creates a new target. The outbound credential comes from an AgentCore Identity credential provider created out of band (no secret in Terraform state) and is injected by the Gateway; the agent runtime never holds it.
+      endpoint                       Streamable HTTP MCP endpoint (https://).
+      description                    Optional target description.
+      auth.type                      "oauth" (client credentials) or "api_key".
+      auth.credential_provider_arn   AgentCore Identity OAuth2 or API-key credential provider ARN.
+      auth.secret_arn                The Secrets Manager secret ARN the provider returned (the Gateway role reads it).
+      auth.scopes                    OAuth scopes to request (oauth only; at most 100, each 1-64 characters).
+      auth.custom_parameters         Extra token request parameters, e.g. audience or resource (oauth only; at most 10).
+      auth.credential_location       "HEADER" or "QUERY_PARAMETER" (api_key only).
+      auth.parameter_name            Header or query parameter carrying the key (api_key only).
+      auth.prefix                    Value prefix, e.g. "Bearer" (api_key only).
+      private_endpoint               Optional VPC Lattice egress: managed_vpc_resource or self_managed_lattice_resource, as on aws_bedrockagentcore_gateway_target.
+      allow.project_ids              Spaces whose stage sessions may call the target (exact match, required).
+      allow.stage_ids                Stages that may call it; null allows every stage.
+      allow.tools                    Tool names (without the target prefix) that may be called; null allows every tool.
+    Only stage sessions are ever allowed; discussion and conflict sessions are denied. Changes to allow rules, endpoints and providers apply live, including to stages that are already running.
+  EOT
+  type = map(object({
+    endpoint    = string
+    description = optional(string)
+    auth = object({
+      type                    = string
+      credential_provider_arn = string
+      secret_arn              = string
+      scopes                  = optional(list(string), [])
+      custom_parameters       = optional(map(string))
+      credential_location     = optional(string)
+      parameter_name          = optional(string)
+      prefix                  = optional(string)
+    })
+    private_endpoint = optional(object({
+      managed_vpc_resource = optional(object({
+        vpc_identifier           = string
+        subnet_ids               = list(string)
+        endpoint_ip_address_type = string
+        security_group_ids       = optional(list(string))
+        routing_domain           = optional(string)
+      }))
+      self_managed_lattice_resource = optional(object({
+        resource_configuration_identifier = string
+      }))
+    }))
+    allow = object({
+      project_ids = list(string)
+      stage_ids   = optional(list(string))
+      tools       = optional(list(string))
+    })
+  }))
+  default  = {}
+  nullable = false
+
+  validation {
+    # Lowercase Gateway target names: never `___`, never the built-in target.
+    condition = alltrue([
+      for name in keys(var.mcp_gateway_custom_targets) :
+      can(regex("^[a-z0-9](-?[a-z0-9]){0,31}$", name)) && name != "aidlc"
+    ])
+    error_message = "mcp_gateway_custom_targets names must be up to 32 lowercase letters and digits with single hyphens between them, and must not be \"aidlc\"."
+  }
+  validation {
+    condition = alltrue([
+      for t in values(var.mcp_gateway_custom_targets) : can(regex("^https://[^\\s]+$", t.endpoint))
+    ])
+    error_message = "mcp_gateway_custom_targets endpoints must be https:// URLs."
+  }
+  validation {
+    # The ARN as returned by Create*CredentialProvider (`bedrock-agentcore`). It
+    # is also the IAM resource of the Gateway role, so the `acps` form some API
+    # reference examples show is refused: IAM would never match it.
+    condition = alltrue([
+      for t in values(var.mcp_gateway_custom_targets) :
+      (t.auth.type == "oauth" && can(regex("^arn:aws[a-z-]*:bedrock-agentcore:[a-z0-9-]+:[0-9]{12}:token-vault/[^/]+/oauth2credentialprovider/[^/]+$", t.auth.credential_provider_arn))) ||
+      (t.auth.type == "api_key" && can(regex("^arn:aws[a-z-]*:bedrock-agentcore:[a-z0-9-]+:[0-9]{12}:token-vault/[^/]+/apikeycredentialprovider/[^/]+$", t.auth.credential_provider_arn)))
+    ])
+    error_message = "mcp_gateway_custom_targets auth.type must be \"oauth\" or \"api_key\" with a matching AgentCore Identity credential provider ARN in the arn:<partition>:bedrock-agentcore:... form returned by create-oauth2-credential-provider or create-api-key-credential-provider (not acps)."
+  }
+  validation {
+    condition = alltrue([
+      for t in values(var.mcp_gateway_custom_targets) :
+      can(regex("^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+$", t.auth.secret_arn))
+    ])
+    error_message = "mcp_gateway_custom_targets auth.secret_arn must be the Secrets Manager secret ARN of the credential provider."
+  }
+  validation {
+    condition = alltrue([
+      for t in values(var.mcp_gateway_custom_targets) :
+      t.auth.type == "oauth" ? (
+        t.auth.credential_location == null && t.auth.parameter_name == null && t.auth.prefix == null
+        ) : (
+        length(t.auth.scopes) == 0 && t.auth.custom_parameters == null &&
+        contains(["HEADER", "QUERY_PARAMETER", "-"], t.auth.credential_location == null ? "-" : t.auth.credential_location)
+      )
+    ])
+    error_message = "mcp_gateway_custom_targets: scopes and custom_parameters apply to oauth only; credential_location (HEADER or QUERY_PARAMETER), parameter_name and prefix apply to api_key only."
+  }
+  validation {
+    # AgentCore Gateway limits for an OAuth credential provider configuration.
+    condition = alltrue([
+      for t in values(var.mcp_gateway_custom_targets) :
+      length(t.auth.scopes) <= 100 &&
+      alltrue([for scope in t.auth.scopes : length(scope) >= 1 && length(scope) <= 64]) &&
+      (t.auth.custom_parameters == null || try(
+        length(t.auth.custom_parameters) <= 10 &&
+        alltrue([for k, v in t.auth.custom_parameters : trimspace(k) != "" && length(k) <= 256 && v != null && length(v) >= 1 && length(v) <= 2048]),
+        false
+      ))
+    ])
+    error_message = "mcp_gateway_custom_targets auth.scopes holds at most 100 scopes of 1-64 characters each; auth.custom_parameters holds at most 10 entries with keys of 1-256 characters and values of 1-2048 characters."
+  }
+  validation {
+    condition = alltrue([
+      for t in values(var.mcp_gateway_custom_targets) :
+      length(t.allow.project_ids) > 0 &&
+      alltrue([for p in t.allow.project_ids : trimspace(p) != ""]) &&
+      (t.allow.stage_ids == null || try(length(t.allow.stage_ids) > 0, false)) &&
+      alltrue([for s in(t.allow.stage_ids == null ? [] : t.allow.stage_ids) : trimspace(s) != ""]) &&
+      (t.allow.tools == null || try(length(t.allow.tools) > 0, false)) &&
+      alltrue([for tool in(t.allow.tools == null ? [] : t.allow.tools) : trimspace(tool) != "" && !strcontains(tool, "___")])
+    ])
+    error_message = "mcp_gateway_custom_targets allow.project_ids must list at least one space; stage_ids and tools are null (all) or non-empty lists, and tool names carry no target prefix."
+  }
+  validation {
+    condition = alltrue([
+      for t in values(var.mcp_gateway_custom_targets) :
+      t.private_endpoint == null || (
+        (try(t.private_endpoint.managed_vpc_resource, null) == null) != (try(t.private_endpoint.self_managed_lattice_resource, null) == null)
+      )
+    ])
+    error_message = "mcp_gateway_custom_targets private_endpoint sets exactly one of managed_vpc_resource or self_managed_lattice_resource."
+  }
+}
+
+variable "runtime_mcp_credentials" {
+  description = "Custom MCP credential profile: \"allow\" (default) or \"gateway_only\", in which the runtime refuses direct custom MCP servers and its role can read no MCP secret and fetch no AgentCore Identity credential (requires enable_mcp_gateway and enable_engine_data)"
+  type        = string
+  default     = "allow"
+
+  validation {
+    condition     = contains(["allow", "gateway_only"], var.runtime_mcp_credentials)
+    error_message = "runtime_mcp_credentials must be \"allow\" or \"gateway_only\"."
+  }
+}
+
+variable "enforce_runtime_grants" {
+  description = "Whether the credential broker refuses the pre-engine-data runtime request shapes. With enable_engine_data, also removes the runtime role's direct Neptune, DynamoDB, S3, SSM and websocket access and its grant on the unqualified source-control function"
+  type        = bool
+  default     = false
 }

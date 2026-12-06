@@ -94,7 +94,7 @@ destination identity. An inherited token or personal key cannot be silently used
 with a different gateway or IdP configuration. Arbitrary configuration fields and
 secret fields in public configuration are rejected.
 
-Platform and space administrators may manage space keys. Public settings expose
+Platform administrators and Space Owners may manage space keys. Public settings expose
 the platform mode, inheritance, readiness and effective connection information.
 Intent configuration displays the pinned connection and explains that it can
 differ from defaults used for new work.
@@ -158,6 +158,27 @@ Custom MCP servers keep their explicitly configured secrets. Reserved inference,
 application credential and runtime control variables cannot be used as custom
 secret references; custom child configurations also scrub credential inheritance.
 
+With a Bedrock gateway configured (`BEDROCK_GATEWAY_URL`, see
+[Bedrock gateway](../using-the-platform/bedrock-gateway.md)), the lease says
+what a Bedrock key is for. The credential broker leases it as
+`bedrock-gateway-key` material that names the gateway, without the legacy
+`value` field, and never as `api-key` material (`redeemAgentBinding`). The Keys
+material adapter delivers that material as `AIDLC_BEDROCK_GATEWAY_TOKEN`, never
+as `AWS_BEARER_TOKEN_BEDROCK`, and only when the runtime's own
+`BEDROCK_GATEWAY_URL` names the same gateway. A runtime that is configured for a
+gateway refuses a Bedrock `api-key` lease. A runtime whose code or configuration
+is from before a gateway change therefore fails the invocation instead of
+sending the key to its former endpoint: an image without the material type
+refuses the lease as unsupported material, and one that reads only `value`
+gets no key.
+
+Only the Claude driver reads the gateway token. It points Claude Code at the
+gateway and presents the key as a Bearer token. OpenCode, Codex and the Mantle
+model lookup read the AWS name, so they cannot send a gateway key to AWS, and
+both CLIs are reported unavailable for that invocation. The runtime rules live
+in `lambda/agentcore/cli/backend-adapters.js`, the material in
+`lambda/shared/agent-credential-lease.js`.
+
 This is a credential-delivery boundary, not a host sandbox. Arbitrary same-UID
 native code is not isolated from the host by environment sanitation or socket
 permissions alone.
@@ -174,8 +195,8 @@ IAM-style authorization ceiling.
 
 `agent-oauth-contract.js` validates separate machine (`client_credentials`) and
 user-sign-in (`authorization_code`) results, their issuer/audience/client, expiry
-and subject identity. User sign-in requires an authorized space/platform
-administrator and explicit consent that the space's runs share the connection.
+and subject identity. User sign-in requires a Space Owner of that space or a platform
+administrator, and explicit consent that the space's runs share the connection.
 A token-shaped value does not select an OAuth flow.
 
 The coordinator uses a durable DynamoDB lease through
@@ -374,8 +395,10 @@ names out of those files as well.
 3. **Runtime provider** (`lambda/agentcore/<id>-runtime-provider.js`). It declares an
    `id`, the `modes` it serves and `materials` keyed by material type, and optionally
    `controlledEnv`, `capabilities`, `verify` and `verificationFailures`. A material
-   adapter maps `{ binding, material }` to `{ env?, credentialEnvironment? }` and may
-   expose `createSession` to own a renewing session. Root:
+   adapter maps `{ binding, material, env }` to `{ env?, credentialEnvironment? }`, where
+   the `env` it receives is the invocation's base environment with the deployment
+   settings an adapter may route by, and may expose `createSession` to own a renewing
+   session. Root:
    `runtime-auth-providers.js`, with a static import so `container-deps.test.js`
    checks the provider's packages against the image manifest. It cannot reach key
    storage, connection records or grant signing, even through a shared module
@@ -455,5 +478,5 @@ provider has needed yet:
 - reviewed creation of secret-bearing connections and their state lifecycle
   (actions, activation, repository storage, `credentialChangeAffects` and
   invocation accounting);
-- space-administrator authorization for provider actions and changes, which are
+- Space Owner authorization for provider actions and changes, which are
   platform-administrator-only today.

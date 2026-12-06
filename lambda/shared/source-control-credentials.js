@@ -1,3 +1,4 @@
+import { parseScopes, missingConnectionScopes } from './git-scopes.js';
 import { getGitConnection } from './git-connection-store.js';
 import {
   discoverGitHubInstallation,
@@ -20,30 +21,34 @@ import { parseCodeCommitRepo } from './git-providers/codecommit-repo.js';
 import { signCodeCommitGitCredential } from './git-providers/codecommit-credential.js';
 import { DEFAULT_AUTHOR_NAME, defaultAuthorEmail } from './git-providers/codecommit.js';
 
-const parseScopes = (raw) =>
-  new Set(
-    String(raw || '')
-      .split(/[\s,]+/)
-      .map((scope) => scope.trim())
-      .filter(Boolean),
-  );
-
-const missingScopes = (connection, provider) => {
-  const required = getProvider(provider).oauth?.requiredConnectionScopes ?? [];
-  const granted = parseScopes(connection?.scope);
-  return required.filter((scope) => !granted.has(scope));
-};
+const missingScopes = (connection, provider) =>
+  missingConnectionScopes(connection?.scope, getProvider(provider).oauth);
 
 const capabilitiesFor = (provider, access) => ({
   metadata: 'read',
   contents: access.canWrite ? 'write' : access.canRead ? 'read' : 'none',
   pullRequests: access.canWrite ? 'write' : 'read',
-  issues: access.canWrite ? 'write' : 'read',
+  issues: provider === 'azure-devops' ? 'none' : access.canWrite ? 'write' : 'read',
   workflows: access.canWrite ? 'write' : 'none',
   repositoryWrite: Boolean(access.canWrite),
   ...(provider === 'gitlab' ? { accessLevel: access.accessLevel } : {}),
 });
 
+// What a GitHub App installation token is asked for when a repository is only
+// read. Verifying a read connection mints with the same set as its later use,
+// so a connection that verifies is one that can be used.
+const GITHUB_APP_READ_PERMISSIONS = Object.freeze({
+  contents: 'read',
+  metadata: 'read',
+  issues: 'read',
+  pull_requests: 'read',
+});
+
+// `access` is what the binding is verified for. `write` is the binding of a
+// repository of the space, which the engine delivers to. `read` is the
+// connection of a repository of the methodology, which is only fetched
+// (source-control-bindings.js, METHODOLOGY): it asks for no more than read
+// access and records no more than that, whatever the credential could do.
 const verifyOAuthBinding = async ({
   ddb,
   ssm,
@@ -53,13 +58,17 @@ const verifyOAuthBinding = async ({
   userId,
   confirmDelegation,
   actorName = null,
+  access: verifiedAccess = 'write',
 }) => {
   if (!confirmDelegation) {
     throw Object.assign(new Error('OAuth delegation must be explicitly confirmed'), {
       code: 'DELEGATION_CONFIRMATION_REQUIRED',
     });
   }
-  const connection = await getGitConnection(ddb, userId, provider);
+  const adapter = getProvider(provider);
+  const instance = adapter.instanceFor(repo);
+  if (instance) adapter.oauth.secretNameFor(instance);
+  const connection = await getGitConnection(ddb, userId, provider, instance);
   if (!connection?.parameterName) {
     throw Object.assign(new Error(`${provider} is not connected for this user`), {
       code: 'CONNECTION_REQUIRED',
@@ -79,34 +88,64 @@ const verifyOAuthBinding = async ({
     item: connection,
     gitProvider: provider,
   });
-  const adapter = getProvider(provider);
   const [access, identity] = await Promise.all([
-    adapter.getRepositoryAccess({ token }, repo),
-    adapter.getAuthenticatedUser({ token }),
+    adapter.getRepositoryAccess({ token, instance }, repo),
+    adapter.getAuthenticatedUser({ token, instance }),
   ]);
-  if (!access.canWrite) {
+  const readOnly = verifiedAccess === 'read';
+  if (readOnly ? !access.canRead : !access.canWrite) {
     throw Object.assign(
       new Error(
-        provider === 'gitlab'
-          ? 'GitLab Developer-or-higher repository access is required'
-          : 'Repository write access is required',
+        readOnly
+          ? 'Repository read access is required'
+          : provider === 'gitlab'
+            ? 'GitLab Developer-or-higher repository access is required'
+            : 'Repository write access is required',
       ),
       { code: 'INSUFFICIENT_REPOSITORY_ACCESS' },
     );
   }
   return {
     authType: `${provider}-oauth`,
-    credentialRef: oauthCredentialRef(provider, userId),
+    credentialRef: oauthCredentialRef(provider, userId, instance),
     connectionUserId: userId,
     connectionDisplayName: actorName,
     actorLogin: identity.login,
     actorName: identity.authorName,
     actorEmail: identity.authorEmail,
-    capabilities: capabilitiesFor(provider, access),
+    capabilities: capabilitiesFor(provider, readOnly ? { ...access, canWrite: false } : access),
   };
 };
 
-const verifyGitHubAppBinding = async ({ ssm, secrets, repo }) => {
+// A read connection through the GitHub App. The installation is not asked for
+// the write permissions a repository of the space needs: the read-scoped mint
+// for this one repository is the proof, and GitHub refuses it for an
+// installation that does not cover the repository or lacks a permission.
+const verifyGitHubAppReadBinding = async ({ secrets, appId, repo, discovered }) => {
+  const token = await getInstallationToken({
+    secrets,
+    appId,
+    installationId: discovered.installationId,
+    repositories: [repo],
+    permissions: GITHUB_APP_READ_PERMISSIONS,
+  });
+  const [access, identity] = await Promise.all([
+    getProvider('github').getRepositoryAccess({ token }, repo),
+    getGitHubAppIdentity({ secrets, appId }),
+  ]);
+  return {
+    authType: 'github-app',
+    credentialRef: appCredentialRef(discovered.installationId),
+    installationId: discovered.installationId,
+    installationAccount: discovered.installationAccount,
+    actorLogin: identity.login,
+    actorName: identity.name,
+    actorEmail: identity.email,
+    capabilities: capabilitiesFor('github', { ...access, canRead: true, canWrite: false }),
+  };
+};
+
+const verifyGitHubAppBinding = async ({ ssm, secrets, repo, access: verifiedAccess = 'write' }) => {
   const { appId } = await getGitHubAppConfig(ssm);
   if (!appId) {
     throw Object.assign(new Error('GitHub App ID and private key must be configured'), {
@@ -118,6 +157,9 @@ const verifyGitHubAppBinding = async ({ ssm, secrets, repo }) => {
     appId,
     repository: repo,
   });
+  if (verifiedAccess === 'read') {
+    return verifyGitHubAppReadBinding({ secrets, appId, repo, discovered });
+  }
   const validated = await validateGitHubAppInstallation(secrets, appId, discovered.installationId);
   // workflows:write is recommended, not required — an installation without it
   // binds fine but the agent cannot modify .github/workflows/ files. Never
@@ -166,7 +208,13 @@ const verifyGitHubAppBinding = async ({ ssm, secrets, repo }) => {
 // author of engine-made commits is configured on the binding. The defaults are
 // the provider's own (git-providers/codecommit.js), so a binding and a
 // server-side merge always name the same author.
-const verifyCodeCommitRoleBinding = async ({ ssm, sts, repo, selection = {} }) => {
+const verifyCodeCommitRoleBinding = async ({
+  ssm,
+  sts,
+  repo,
+  selection = {},
+  access: verifiedAccess = 'write',
+}) => {
   if (!sts) {
     throw Object.assign(new Error('STS client is required for CodeCommit role verification'), {
       code: 'STS_UNAVAILABLE',
@@ -203,15 +251,17 @@ const verifyCodeCommitRoleBinding = async ({ ssm, sts, repo, selection = {} }) =
     );
   }
   const accountId = roleAccountId(roleArn);
-  // Prove the whole chain once, with the write-scoped session policy the
-  // engine will use: trust policy + external ID + tenant role policy + the
+  // Prove the whole chain once, with the session policy the engine will use
+  // (write-scoped for a repository of the space, read-scoped for one that is
+  // only fetched): trust policy + external ID + tenant role policy + the
   // repository actually existing. The provider probe is read-only.
+  const readOnly = verifiedAccess === 'read';
   const credentials = await assumeCodeCommitRole({
     sts,
     roleArn,
     externalId,
     repoArn: target.arn,
-    access: 'write',
+    access: readOnly ? 'read' : 'write',
     executionId: 'verify',
   });
   const access = await getProvider('codecommit').getRepositoryAccess(
@@ -226,7 +276,7 @@ const verifyCodeCommitRoleBinding = async ({ ssm, sts, repo, selection = {} }) =
   // Write authority is what the session policy asked for; a tenant role that
   // lacks GitPush surfaces as a push failure, not a bind failure — the same
   // trade-off as github-app, where the mint is the proof.
-  const roleAccess = { ...access, canRead: true, canWrite: true };
+  const roleAccess = { ...access, canRead: true, canWrite: !readOnly };
   const actorName = String(selection.committerName || '').trim() || DEFAULT_AUTHOR_NAME;
   const actorEmail =
     String(selection.committerEmail || '').trim() || defaultAuthorEmail(target.accountId);
@@ -262,15 +312,19 @@ const verifyBindingCredential = async ({
   confirmDelegation = false,
   actorName = null,
   selection = {},
+  access = 'write',
 }) => {
+  if (access !== 'write' && access !== 'read') {
+    throw new Error(`Unsupported binding access: ${access}`);
+  }
   if (authType === 'github-app') {
     if (provider !== 'github') throw new Error('GitHub App auth is only valid for GitHub');
-    return verifyGitHubAppBinding({ ssm, secrets, repo });
+    return verifyGitHubAppBinding({ ssm, secrets, repo, access });
   }
   if (authType === 'codecommit-role') {
     if (provider !== 'codecommit')
       throw new Error('CodeCommit role auth is only valid for CodeCommit');
-    return verifyCodeCommitRoleBinding({ ssm, sts, repo, selection });
+    return verifyCodeCommitRoleBinding({ ssm, sts, repo, selection, access });
   }
   if (authType !== `${provider}-oauth`) {
     throw new Error(`Invalid auth type ${authType} for ${provider}`);
@@ -284,6 +338,7 @@ const verifyBindingCredential = async ({
     userId,
     confirmDelegation,
     actorName,
+    access,
   });
 };
 
@@ -360,12 +415,7 @@ const resolveBindingCredential = async ({
       repositories: [binding.repo],
       permissions:
         requiredAccess === 'read'
-          ? {
-              contents: 'read',
-              metadata: 'read',
-              issues: 'read',
-              pull_requests: 'read',
-            }
+          ? GITHUB_APP_READ_PERMISSIONS
           : {
               contents: 'write',
               pull_requests: 'write',
@@ -375,10 +425,19 @@ const resolveBindingCredential = async ({
     });
     username = 'x-access-token';
   } else {
-    const connection = await getGitConnection(ddb, binding.connectionUserId, binding.provider);
+    const adapter = getProvider(binding.provider);
+    const instance = adapter.instanceFor(binding.repo);
+    if (instance) adapter.oauth.secretNameFor(instance);
+    const connection = await getGitConnection(
+      ddb,
+      binding.connectionUserId,
+      binding.provider,
+      instance,
+    );
     if (
       !connection?.parameterName ||
-      binding.credentialRef !== oauthCredentialRef(binding.provider, binding.connectionUserId)
+      binding.credentialRef !==
+        oauthCredentialRef(binding.provider, binding.connectionUserId, instance)
     ) {
       throw Object.assign(new Error('Delegated OAuth connection is unavailable'), {
         code: 'CONNECTION_REQUIRED',
@@ -407,7 +466,7 @@ const resolveBindingCredential = async ({
     // token can be rejected before its recorded expiry (clock skew, revocation,
     // or a refresh race that this call read mid-rotation). Refresh past the
     // rejected token and retry before anyone concludes the binding is broken.
-    if (binding.provider === 'gitlab' || binding.provider === 'bitbucket') {
+    if (typeof adapter.oauth?.refreshAccessToken === 'function') {
       const rejectedToken = token;
       refresh = () =>
         ensureFreshGitToken({

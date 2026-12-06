@@ -24,12 +24,19 @@ import mcpValidatorPkg from '../../shared/mcp-validator.js';
 import {
   computeSurvivors,
   resolveMcpSecrets as defaultResolveMcpSecrets,
-  RESERVED_MCP_ENV_KEYS,
+  isReservedMcpEnvKey,
 } from '../mcp-secret-resolver.js';
 import { mcpSecretPaths } from '../mcp-secret-paths.js';
 import { fileURLToPath } from 'node:url';
 import { captureChild } from '../cli/spawn.js';
 import { currentSandbox } from '../sandbox/launcher.js';
+import { scopedCommand } from '../sandbox/workspace-scope.js';
+import { resolveVerificationMcpSecrets } from '../mcp-secret-broker.js';
+import {
+  RUNTIME_MCP_GATEWAY_ONLY,
+  RUNTIME_MCP_GATEWAY_ONLY_MESSAGE,
+  gatewayOnlyMcp,
+} from '../../shared/runtime-mcp-policy.js';
 
 const { validateMcpServers, toMcpServerMap, extractSecretRefs } = mcpValidatorPkg;
 
@@ -68,7 +75,7 @@ const expandServerSecrets = (server, secretEnv) => {
 //            SDK's safe default so uvx/npx/etc. on the image PATH resolve)
 //   http   → StreamableHTTPClientTransport (handles session id + init notif)
 //   sse    → SSEClientTransport
-const makeTransport = (server) => {
+const makeTransport = (server, launch) => {
   if (typeof server.url === 'string') {
     const url = new URL(server.url);
     const requestInit = server.headers ? { headers: server.headers } : undefined;
@@ -76,9 +83,11 @@ const makeTransport = (server) => {
       ? new SSEClientTransport(url, requestInit ? { requestInit } : undefined)
       : new StreamableHTTPClientTransport(url, requestInit ? { requestInit } : undefined);
   }
+  // The SDK starts the server itself, so the command gets the workspace scope here.
+  const [command, args] = launch(server.command, server.args ?? []);
   return new StdioClientTransport({
-    command: server.command,
-    args: server.args ?? [],
+    command,
+    args,
     env: {
       ...getDefaultEnvironment(),
       ...Object.fromEntries(
@@ -103,7 +112,7 @@ const makeTransport = (server) => {
 
 // Default probe: connect (runs the full MCP handshake), list tools, close.
 // Resolves { ok:true, tools } | { ok:false, error }. Never throws.
-const defaultProbeServer = async (server, { timeoutMs }) => {
+const defaultProbeServer = async (server, { timeoutMs, launch = scopedCommand }) => {
   if (currentSandbox().enabled) {
     // The SDK owns both its child processes and HTTP transports. Run the whole
     // handshake inside SRT so neither transport can bypass the selected policy.
@@ -129,7 +138,7 @@ const defaultProbeServer = async (server, { timeoutMs }) => {
   const client = new Client(CLIENT_INFO, { capabilities: {} });
   let transport;
   try {
-    transport = makeTransport(server);
+    transport = makeTransport(server, launch);
   } catch (e) {
     return { ok: false, error: `bad server config: ${e?.message ?? e}` };
   }
@@ -157,7 +166,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && process.argv[2] === '-
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
   const { server, timeoutMs } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  const result = await defaultProbeServer(server, { timeoutMs });
+  // This process is inside the sandbox, and so inside the workspace scope: the
+  // server starts as it is. A second namespace cannot be made in here.
+  const result = await defaultProbeServer(server, {
+    timeoutMs,
+    launch: (command, args) => [command, args],
+  });
   process.stdout.write(JSON.stringify(result));
   process.exit(0);
 }
@@ -184,6 +198,12 @@ export const verifyMcp = async (payload, deps = {}) => {
     timeoutMs = DEFAULT_TIMEOUT_MS,
     resolveMcpSecrets = defaultResolveMcpSecrets,
   } = deps;
+
+  // gateway_only: the agents Lambda refuses verification before dispatch; the
+  // runtime refuses it too, before resolving or connecting to anything.
+  if (gatewayOnlyMcp()) {
+    return { error: RUNTIME_MCP_GATEWAY_ONLY_MESSAGE, code: RUNTIME_MCP_GATEWAY_ONLY };
+  }
 
   const projectId = payload?.projectId || null;
   // Normalize input into the two-tier shape. Legacy single-map payloads (older
@@ -225,28 +245,44 @@ export const verifyMcp = async (payload, deps = {}) => {
   const overrides = projectId ? { project: unsaved } : { global: unsaved };
 
   let secretEnv = {};
-  try {
-    ({ secretEnv } = await resolveMcpSecrets({
-      survivingGlobal,
-      survivingProject,
-      globalPath,
-      projectPath,
-      overrides,
-    }));
-  } catch {
-    // A collision, reserved-name, or unresolved ref threw. Fall back to per-server
-    // reporting: resolve whatever we can (best-effort, no throw) so servers WITHOUT
-    // an offending ref still probe. Collisions/reserved/missing are reported per
-    // server below — never masked by the merge.
-    secretEnv = await resolveBestEffort({
-      survivingGlobal,
-      survivingProject,
-      globalPath,
-      projectPath,
-      overrides,
-      resolveMcpSecrets,
-    });
-  }
+  let brokerResults = null;
+  const remote = Boolean(process.env.ENGINE_DATA_FUNCTION);
+  if (remote) {
+    if (globalRefSet.size || projectRefSet.size) {
+      try {
+        ({ secretEnv, results: brokerResults } = await resolveVerificationMcpSecrets({
+          projectId,
+          mcpServersByTier: { global, project },
+          verificationGrant: payload?.verificationGrant,
+          unsavedSecrets: payload?.unsavedSecrets,
+        }));
+      } catch {
+        return { error: 'MCP secret broker resolution failed' };
+      }
+    }
+  } else
+    try {
+      ({ secretEnv } = await resolveMcpSecrets({
+        survivingGlobal,
+        survivingProject,
+        globalPath,
+        projectPath,
+        overrides,
+      }));
+    } catch {
+      // A collision, reserved-name, or unresolved ref threw. Fall back to per-server
+      // reporting: resolve whatever we can (best-effort, no throw) so servers WITHOUT
+      // an offending ref still probe. Collisions/reserved/missing are reported per
+      // server below — never masked by the merge.
+      secretEnv = await resolveBestEffort({
+        survivingGlobal,
+        survivingProject,
+        globalPath,
+        projectPath,
+        overrides,
+        resolveMcpSecrets,
+      });
+    }
 
   // Build the merged survivor map (same as the runtime) and probe each entry.
   const survivorMap = {
@@ -259,11 +295,12 @@ export const verifyMcp = async (payload, deps = {}) => {
   const names = Object.keys(survivorMap);
   const entries = await Promise.all(
     names.map(async (name) => {
+      if (brokerResults?.[name]?.ok === false) return [name, brokerResults[name]];
       const refs = refsByServer[name] ?? [];
       // Reserved-name guard (same hard boundary the resolver enforces): a ref may
       // not shadow a runtime env key (auth / AWS creds / cache). Report it as a
       // distinct, actionable per-server error rather than a generic "not set".
-      const reservedRef = refs.find((v) => RESERVED_MCP_ENV_KEYS.has(v));
+      const reservedRef = refs.find((v) => isReservedMcpEnvKey(v));
       if (reservedRef) {
         return [
           name,
@@ -296,6 +333,17 @@ export const verifyMcp = async (payload, deps = {}) => {
         ];
       }
       const expanded = expandServerSecrets(survivorMap[name], secretEnv);
+      if (remote) {
+        try {
+          const result = await probeServer(expanded, { timeoutMs });
+          return [
+            name,
+            result?.ok === true ? result : { ok: false, error: 'MCP server probe failed' },
+          ];
+        } catch {
+          return [name, { ok: false, error: 'MCP server probe failed' }];
+        }
+      }
       return [name, await probeServer(expanded, { timeoutMs })];
     }),
   );

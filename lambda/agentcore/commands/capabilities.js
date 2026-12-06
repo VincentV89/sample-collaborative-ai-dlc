@@ -11,12 +11,18 @@
 // control-plane lambda via ListInferenceProfiles, NOT here. A runtime auth
 // provider whose material this invocation adapted may add its own fields.
 //
+// `nativeWorkspace` reports whether the workspace storage of native intents is
+// mounted in this runtime (../native-workspace.js). It is read from the mount
+// itself, so a runtime that was created without the storage reports false.
+//
 // Pure of process spawning: the CLI discovery + the Kiro model spawn are injected
 // so the command is unit-tested without a real kiro-cli.
 
 import { SUPPORTED_CLIS, buildKiroListModels, parseKiroModels } from '../cli/drivers.js';
+import { blockedByBedrockGateway } from '../cli/backend-adapters.js';
 import { discoverInstalledClis as defaultDiscover } from '../cli/discover.js';
 import { captureChild as defaultCapture } from '../cli/spawn.js';
+import { nativeWorkspaceAvailable as defaultNativeWorkspaceAvailable } from '../native-workspace.js';
 import {
   AGENT_AUTH_PROTOCOL_VERSION,
   AGENT_CREDENTIAL_PROVIDERS,
@@ -28,6 +34,16 @@ import {
   RUNTIME_VERIFICATION_MODES,
   runtimeCapabilityContributions,
 } from '../credential-material-registry.js';
+
+// parseKiroModels turns any output into a list; this tells a model list (which
+// may be empty) from output that is not one.
+const isKiroModelList = (stdout) => {
+  try {
+    return Array.isArray(JSON.parse(stdout ?? '')?.models);
+  } catch {
+    return false;
+  }
+};
 
 export const capabilities = async (_payload, deps = {}) => {
   const {
@@ -43,6 +59,7 @@ export const capabilities = async (_payload, deps = {}) => {
     agentAuthModes = RUNTIME_AGENT_AUTH_MODES,
     agentAuthVerification = RUNTIME_VERIFICATION_MODES,
     capabilityContributions = runtimeCapabilityContributions,
+    nativeWorkspaceAvailable = defaultNativeWorkspaceAvailable,
   } = deps;
 
   let installed = [];
@@ -54,16 +71,28 @@ export const capabilities = async (_payload, deps = {}) => {
 
   // Per-CLI availability: installed AND authed. The UI uses `available` to gate
   // selection (running an un-authed CLI just fails), and surfaces `installed` /
-  // `authed` so it can explain WHY a CLI is unavailable.
+  // `authed` so it can explain WHY a CLI is unavailable. A CLI whose key belongs
+  // to a Bedrock gateway it cannot reach is authed but not available, and says so.
   const clis = SUPPORTED_CLIS.map((cli) => {
     const isInstalled = installed.includes(cli);
     const provider = credentialProviderForCli(cli);
     const isAuthed = provider ? authenticatedProviders.includes(provider) : true;
-    return { cli, installed: isInstalled, authed: isAuthed, available: isInstalled && isAuthed };
+    const gatewayBlocked = isAuthed && blockedByBedrockGateway(cli, env);
+    return {
+      cli,
+      installed: isInstalled,
+      authed: isAuthed,
+      available: isInstalled && isAuthed && !gatewayBlocked,
+      ...(gatewayBlocked ? { unavailableReason: 'bedrock-gateway' } : {}),
+    };
   });
 
   // Kiro models — only when kiro is installed (the binary must exist to ask it).
-  let kiroModels = { models: [], default: null };
+  // `source` tells the control plane whether the list is an answer (`catalog`,
+  // which includes "Kiro is not installed, so there are no models") or a failed
+  // lookup (`error`: the CLI could not be run, or printed something that is not
+  // a model list); without it an empty list could mean either.
+  let kiroModels = { models: [], default: null, source: 'catalog' };
   if (installed.includes('kiro')) {
     try {
       const list = buildKiroListModels();
@@ -72,13 +101,17 @@ export const capabilities = async (_payload, deps = {}) => {
         args: list.args,
         env: env.KIRO_API_KEY ? { KIRO_API_KEY: env.KIRO_API_KEY } : {},
       });
-      kiroModels = parseKiroModels(stdout ?? '');
+      kiroModels = {
+        ...parseKiroModels(stdout ?? ''),
+        source: isKiroModelList(stdout) ? 'catalog' : 'error',
+      };
     } catch {
-      kiroModels = { models: [], default: null };
+      kiroModels = { models: [], default: null, source: 'error' };
     }
   }
 
   const contributions = await capabilityContributions({ env, materialTypes });
+  const nativeWorkspace = await nativeWorkspaceAvailable();
   return {
     ok: true,
     ...contributions,
@@ -89,5 +122,6 @@ export const capabilities = async (_payload, deps = {}) => {
     agentAuthVerification: [...agentAuthVerification],
     invocationAccounting: true,
     sandboxEnforcement: true,
+    nativeWorkspace,
   };
 };

@@ -12,6 +12,7 @@ import { useTrackerProviders } from '@/hooks/useTrackerProviders';
 // platform connection set by an admin, so it can never reach here.
 export interface GitConnectButtonProps {
   provider: OAuthGitProvider;
+  instance?: string;
   connected: boolean;
   reauthorizationRequired?: boolean;
   missingScopes?: string[];
@@ -45,10 +46,19 @@ const PROVIDER_META = {
       'px-4 py-2 bg-[#0052CC] text-white rounded opacity-50 cursor-not-allowed self-start',
     connectedClass: 'text-green-600 text-sm',
   },
+  'azure-devops': {
+    label: 'Azure Repos',
+    connectClass:
+      'px-4 py-2 bg-[#0078d4] text-white rounded hover:bg-[#106ebe] disabled:opacity-50 self-start',
+    disabledClass:
+      'px-4 py-2 bg-[#0078d4] text-white rounded opacity-50 cursor-not-allowed self-start',
+    connectedClass: 'text-green-600 text-sm',
+  },
 };
 
 export function GitConnectButton({
   provider,
+  instance,
   connected,
   reauthorizationRequired = false,
   missingScopes = [],
@@ -57,7 +67,7 @@ export function GitConnectButton({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const meta = PROVIDER_META[provider];
-  const service = getGitProviderService(provider);
+  const service = getGitProviderService(provider, instance);
 
   // Operator-side OAuth-app config — disable the Connect button when the
   // deployment hasn't populated this provider's OAuth secret yet, with helper
@@ -67,11 +77,13 @@ export function GitConnectButton({
   const { providers, loading: providersLoading, failed: providersFailed } = useTrackerProviders();
   // null while loading; true if the provider reports configured OR the fetch
   // itself failed (let the user try anyway rather than block on a transient blip).
-  const configured = providersLoading
-    ? null
-    : providersFailed
-      ? true
-      : (providers.find((p) => p.id === trackerId)?.configured ?? false);
+  const configured = instance
+    ? true
+    : providersLoading
+      ? null
+      : providersFailed
+        ? true
+        : (providers.find((p) => p.id === trackerId)?.configured ?? false);
 
   const handleConnect = async () => {
     setLoading(true);

@@ -33,7 +33,6 @@ import { mapWithConcurrency } from './concurrency.js';
 import {
   bodyToString,
   bodyToStringWithin,
-  buildMethodologyCatalog,
   isNotFound,
   isPreconditionFailed,
 } from './methodology-catalog.js';
@@ -41,6 +40,7 @@ import { canonicalJson } from './workflow-checkpoint.js';
 import {
   AIDLC_RELEASE_IMPORTER_REVISION,
   FIRST_FINGERPRINTED_IMPORTER_REVISION,
+  buildReleaseCatalog,
   currentMapperFingerprint,
   pinnedMapperFingerprint,
 } from './aidlc-release-importer.js';
@@ -332,7 +332,7 @@ const buildReleaseBundle = ({
 
   const normalizedFiles = normalizeReleaseFiles({ profile, files });
   const { blocks, workflow, sensorScripts, runtimeFiles } = buildFromFiles(normalizedFiles);
-  const catalog = buildMethodologyCatalog({ ref: sourceSha, blocks, workflow, sensorScripts });
+  const catalog = buildReleaseCatalog({ ref: sourceSha, blocks, workflow, sensorScripts });
 
   const entries = [];
   for (const block of blocks.toSorted(
@@ -710,6 +710,14 @@ const verifyPublishedBytes = async ({ s3, bucket, manifest, objects }) => {
 };
 
 /**
+ * Reads back every object and the catalog an already-published manifest names,
+ * and throws `release_verification_failed` naming any that is missing or holds
+ * other bytes. The same check publication runs before writing the manifest.
+ */
+const verifyPublishedRelease = ({ s3, bucket, manifest }) =>
+  verifyPublishedBytes({ s3, bucket, manifest, objects: manifest.objects ?? [] });
+
+/**
  * Writes the bundle in dependency order and only then the manifest. The
  * manifest is the publication marker: readers that find it can assume every
  * object and the catalog were already verified present with the exact bytes it
@@ -845,6 +853,7 @@ export {
   releaseManifestKey,
   runtimeObjectKey,
   validateReleaseManifest,
+  verifyPublishedRelease,
 };
 
 export default {
@@ -862,4 +871,5 @@ export default {
   releaseManifestKey,
   runtimeObjectKey,
   validateReleaseManifest,
+  verifyPublishedRelease,
 };

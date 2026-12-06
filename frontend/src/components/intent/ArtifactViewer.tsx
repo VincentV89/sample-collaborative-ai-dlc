@@ -11,10 +11,12 @@ import { ArtifactEditControls, ArtifactStaleBadge } from '@/components/intent/Ar
 import { ArtifactContentEditor } from '@/components/intent/ArtifactContentEditor';
 import { ArtifactHistoryDrawer } from '@/components/intent/ArtifactHistoryDrawer';
 import { ArtifactContent } from '@/components/intent/ArtifactContent';
+import { ArtifactBodyStatus } from '@/components/intent/ArtifactBodyStatus';
 import { rendersAsHtml } from '@/components/intent/ArtifactHtmlFrame';
 import type { GraphNeighbor } from '@/hooks/useIntentGraph';
 import type { IntentArtifact } from '@/services/intents';
 import { ChevronDown } from 'lucide-react';
+import { sentenceCaseSlug } from '@/lib/timelineEvents';
 
 // V2 artifact card, modeled on v1's ArtifactCard visual language
 // (type-colored left border) but fed by the intent detail DTO. Artifacts are
@@ -34,10 +36,13 @@ export function ArtifactViewer({
   artifact,
   graphNeighbors = [],
   derivedItemCount = 0,
+  onRetryContent,
 }: {
   artifact: IntentArtifact;
   graphNeighbors?: GraphNeighbor[];
   derivedItemCount?: number;
+  /** Retries a body that failed to load. */
+  onRetryContent?: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -66,14 +71,14 @@ export function ArtifactViewer({
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               {artifact.artifactType && (
-                <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground/60">
-                  {artifact.artifactType}
+                <span className="text-2xs font-medium text-muted-foreground">
+                  {sentenceCaseSlug(artifact.artifactType)}
                 </span>
               )}
               {superseded && (
                 <Badge
                   variant="outline"
-                  className="bg-muted px-1.5 py-0 text-[10px] text-muted-foreground"
+                  className="bg-muted px-1.5 py-0 text-2xs text-muted-foreground"
                   title="Superseded by a rewind — the re-run will update or replace it"
                 >
                   superseded
@@ -113,6 +118,7 @@ export function ArtifactViewer({
           <ArtifactContentEditor artifact={artifact} onDone={() => setEditing(false)} />
         ) : (
           <>
+            <ArtifactBodyStatus artifact={artifact} onRetry={onRetryContent} className="mt-2" />
             {content && (
               <div className="prose prose-sm dark:prose-invert mt-2 max-w-none">
                 <ArtifactContent

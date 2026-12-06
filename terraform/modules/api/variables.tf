@@ -44,6 +44,12 @@ variable "web_acl_arn" {
   default     = ""
 }
 
+variable "access_log_identity" {
+  description = "Record the caller's Cognito subject (sub) and access-token client_id in the REST API access log; null enables it only in prod"
+  type        = bool
+  default     = null
+}
+
 variable "waf_enabled" {
   description = "Whether to associate the API stage with AWS WAF"
   type        = bool
@@ -214,6 +220,12 @@ variable "bedrock_region" {
   type        = string
 }
 
+variable "bedrock_gateway_url" {
+  description = "Bedrock gateway that API-key inference is sent to. The agents Lambda reports it in agent settings so the UI can label keys as gateway keys. Empty when inference goes to Amazon Bedrock"
+  type        = string
+  default     = ""
+}
+
 variable "environment_registry_table_name" {
   description = "Managed environment registry table used to resolve project runtime targets"
   type        = string
@@ -222,6 +234,23 @@ variable "environment_registry_table_name" {
 variable "runtime_compatibility_version" {
   description = "Runtime contract version supported by the protected core runtime"
   type        = string
+}
+
+variable "enable_engine_data" {
+  description = "Whether the engine's data access (process state, graph, catalog, blobs, realtime) goes through engine-data, with credentials/secrets through the broker and review operations through the source-control runtime alias; the intents Lambda then signs execution grants and verify-mcp a broker verification grant (static, for plan-time counts)"
+  type        = bool
+  default     = false
+}
+
+variable "runtime_mcp_credentials" {
+  description = "Custom MCP credential profile: \"allow\" (default) or \"gateway_only\", in which the agents Lambda refuses direct custom MCP servers, their secrets and runtime MCP verification"
+  type        = string
+  default     = "allow"
+
+  validation {
+    condition     = contains(["allow", "gateway_only"], var.runtime_mcp_credentials)
+    error_message = "runtime_mcp_credentials must be \"allow\" or \"gateway_only\"."
+  }
 }
 
 
@@ -351,4 +380,20 @@ variable "api_gateway_account_id" {
 variable "v2_executions_table_name" {
   description = "Process table used for authentication policy, reviews, and invocation inventory"
   type        = string
+}
+
+variable "access_table_name" {
+  type = string
+}
+
+variable "azure_devops_lambda_invoke_arn" {
+  description = "Invoke ARN of the azure_devops Lambda"
+  type        = string
+  default     = ""
+}
+
+variable "azure_devops_lambda_name" {
+  description = "Name of the azure_devops Lambda function"
+  type        = string
+  default     = ""
 }

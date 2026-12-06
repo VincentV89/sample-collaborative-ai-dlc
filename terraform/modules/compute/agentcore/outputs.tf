@@ -75,7 +75,7 @@ output "network_mode" {
 
 output "runtime_subnet_ids" {
   description = "Subnets inherited by managed environment runtimes"
-  value       = aws_subnet.agentcore[*].id
+  value       = local.runtime_subnet_ids
 }
 
 output "runtime_security_group_ids" {
@@ -106,6 +106,16 @@ output "managed_environment_repository_arn" {
 output "image_digest_amd64" {
   description = "Digest of the amd64 core image build (empty when build_amd64_image is disabled)"
   value       = var.build_amd64_image ? data.aws_ecr_image.agentcore_amd64[0].image_digest : ""
+}
+
+output "gateway_grant_retirement_table_name" {
+  description = "Table of retired MCP Gateway grant ids (null when the Gateway is disabled)"
+  value       = local.mcp_gateway_enabled ? aws_dynamodb_table.gateway_grant_retirements[0].name : null
+}
+
+output "gateway_grant_retirement_table_arn" {
+  description = "ARN of the retired MCP Gateway grant table (null when the Gateway is disabled)"
+  value       = local.mcp_gateway_enabled ? aws_dynamodb_table.gateway_grant_retirements[0].arn : null
 }
 
 output "gateway_grant_key_arn" {

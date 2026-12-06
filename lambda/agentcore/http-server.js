@@ -6,7 +6,7 @@ import {
 //
 // Bedrock AgentCore Runtime requires a container that listens on 0.0.0.0:8080
 // (ARM64) and serves:
-//   GET  /ping         → 200 { status: "Healthy" | "HealthyBusy", time_of_last_update }
+//   GET  /ping         → 200 { status: "Healthy" | "HealthyBusy" }
 //                        HealthyBusy keeps the runtime SESSION alive while a stage
 //                        runs (a stage can take many minutes).
 //   POST /invocations  → run a command; JSON in, JSON out.
@@ -21,6 +21,12 @@ import {
 //     → accepts in ms, runs init-ws as a background job (clone + branch
 //       publish can outlive the orchestrator Lambda), completes the
 //       orchestrator's durable callback with init-ws's {ok, reason, detail}.
+//   { "command": "native-prepare-start", projectId, intentId, executionId, callbackId }
+//     → accepts in ms like init-ws-start; a background job prepares the
+//       workspace of a NATIVE intent on the workspace storage (directory,
+//       checkouts, attachments) and completes the orchestrator's durable
+//       callback with {ok, reason, detail}. What belongs to the intent is read
+//       from its execution row, not from the payload.
 //   { "command": "run-stage", ...runStage args }
 //   { "command": "run-stage-start", ...runStage args, stageCallbackId }
 //     → accepts in ms, runs the stage as a background job, completes the
@@ -81,12 +87,25 @@ import http from 'node:http';
 import { createProcessStore } from '../shared/v2-process-store.js';
 import { commandDefinition } from './command-registry.js';
 import { installProcessGroupShutdown } from './cli/spawn.js';
-import { createCredentialSession } from './credential-session.js';
-import { accountCredentialInvocation } from './invocation-accounting.js';
-import { runWithGatewayGrant } from './mcp/gateway-context.js';
+import { prepareCredentialInvocation } from './invocation-context.js';
+import { currentGatewayGrant, runWithGatewayGrant } from './mcp/gateway-context.js';
 import { resolveInvocationSandbox, withSandbox } from './sandbox/launcher.js';
-import { readSandboxSettings } from '../shared/sandbox-settings.js';
+import {
+  captureSandboxSettings,
+  dispatchedSandbox,
+  readSandboxSettings,
+} from '../shared/sandbox-settings.js';
 import { validateSandboxConfig } from '../shared/sandbox-config.js';
+import {
+  blobAccessFor,
+  createRemoteGraphAccess,
+  createRemoteProcessStore,
+  directGraphTripwire,
+  misconfiguredGraphAccess,
+  misconfiguredProcessStore,
+} from './engine-data-client.js';
+import { localEngineGraph } from './engine-graph.js';
+import { pinCustomRuleVersions } from '../shared/custom-rule-versions.js';
 
 const logger = new Logger({ persistentKeys: { component: 'agentcore' } });
 
@@ -107,9 +126,9 @@ export const createBusyTracker = () => {
 };
 
 export const createRecordLearningHandler =
-  ({ recordLearning, store, openGraph, broadcast }) =>
+  ({ recordLearning, store, openGraph, openEngineGraph, broadcast }) =>
   (payload) =>
-    recordLearning(payload, { store, openGraph, broadcast });
+    recordLearning(payload, { store, openGraph, openEngineGraph, broadcast });
 
 // Dispatch one parsed invocation to the right command handler. PURE of HTTP —
 // returns { statusCode, body }. `handlers` = { initWs, runStage }; `busy` is the
@@ -137,27 +156,29 @@ export const dispatchInvocation = async ({
   busy?.enter();
   let credentialSession = null;
   try {
-    const context =
-      prepareInvocation && definition.agentAuth
-        ? await prepareInvocation(payload, definition.agentAuth)
-        : {};
-    const handlerPayload = { ...payload };
-    delete handlerPayload.agentCredentialGrant;
-    delete handlerPayload.gatewayGrant;
-    credentialSession = context.credentialSession ?? null;
-    delete handlerPayload.sandbox;
-    delete handlerPayload.agentSandbox;
-    const operation = () =>
-      runWithGatewayGrant(payload.gatewayGrant ?? null, () =>
+    // Credential preparation and the sandbox policy both read the execution's
+    // META, so they run under the invocation's grant like the handler does.
+    const result = await runWithGatewayGrant(payload.gatewayGrant ?? null, async () => {
+      const context =
+        prepareInvocation && definition.agentAuth
+          ? await prepareInvocation(payload, definition.agentAuth)
+          : {};
+      const handlerPayload = { ...payload };
+      delete handlerPayload.agentCredentialGrant;
+      delete handlerPayload.gatewayGrant;
+      credentialSession = context.credentialSession ?? null;
+      delete handlerPayload.sandbox;
+      delete handlerPayload.agentSandbox;
+      const operation = () =>
         credentialSession
           ? credentialSession.run(() => handler(handlerPayload, context))
-          : handler(handlerPayload, context),
-      );
-    const sandbox =
-      prepareSandbox && (definition.agentAuth || command === 'verify-mcp')
-        ? await prepareSandbox(payload)
-        : null;
-    const result = sandbox ? await withSandbox(sandbox, operation) : await operation();
+          : handler(handlerPayload, context);
+      const sandbox =
+        prepareSandbox && (definition.agentAuth || command === 'verify-mcp')
+          ? await prepareSandbox(payload)
+          : null;
+      return sandbox ? withSandbox(sandbox, operation) : operation();
+    });
     // Command-level failures are part of the application protocol. Keep them on
     // HTTP 200 so Bedrock AgentCore returns the JSON body to the orchestrator
     // instead of turning the response into an SDK transport exception. Log them
@@ -218,10 +239,11 @@ export const createServer = ({
     };
 
     if (req.method === 'GET' && req.url === '/ping') {
-      return send(200, {
-        status: busy.status,
-        time_of_last_update: Math.floor(Date.parse(now()) / 1000),
-      });
+      // No time_of_last_update: a value that advances on every ping reads as a
+      // continuous status change, so AgentCore never applies the idle timeout
+      // and every session lives until its maximum lifetime. Without the field
+      // the platform tracks status changes itself.
+      return send(200, { status: busy.status });
     }
     if (req.method === 'POST' && req.url === '/invocations') {
       let payload;
@@ -244,12 +266,110 @@ export const createServer = ({
   });
 };
 
+// With engine-data enabled the engine's process state goes through the
+// engine-data Lambda under each invocation's grant. That is only coherent when
+// the built-in MCP also runs remotely; otherwise the store fails closed.
+export const processStoreFor = ({
+  env = process.env,
+  ddb,
+  createLocal = createProcessStore,
+  createRemote = createRemoteProcessStore,
+  misconfigured = misconfiguredProcessStore,
+} = {}) => {
+  if (!env.ENGINE_DATA_FUNCTION) return createLocal({ ddb, tableName: env.V2_PROCESS_TABLE });
+  if (!env.AIDLC_MCP_GATEWAY_URL) {
+    logger.error('engine data is enabled without the MCP Gateway; process store disabled');
+    return misconfigured('Engine data requires the MCP Gateway');
+  }
+  return createRemote({ grant: currentGatewayGrant });
+};
+
+// The engine's Neptune access, chosen once with the process store. With engine
+// data enabled every engine graph operation goes to engine-data under the
+// invocation's grant and the direct opener handed to commands is a tripwire, so
+// a path that still opens its own connection fails rather than using the
+// runtime role. `engineData` lets commands refuse work no grant can authorize.
+export const graphAccessFor = ({
+  env = process.env,
+  openGraph,
+  createLocal = localEngineGraph,
+  createRemote = createRemoteGraphAccess,
+} = {}) => {
+  if (!env.ENGINE_DATA_FUNCTION) {
+    return { engineData: false, openGraph, openEngineGraph: createLocal({ openGraph }) };
+  }
+  const tripwire = directGraphTripwire();
+  if (!env.AIDLC_MCP_GATEWAY_URL) {
+    logger.error('engine data is enabled without the MCP Gateway; graph access disabled');
+    return {
+      engineData: true,
+      openGraph: tripwire,
+      openEngineGraph: misconfiguredGraphAccess('Engine data requires the MCP Gateway'),
+    };
+  }
+  return {
+    engineData: true,
+    openGraph: tripwire,
+    openEngineGraph: createRemote({ grant: currentGatewayGrant }),
+  };
+};
+
+// The checkpoint's custom-rule pinning as a semantic operation. With engine
+// data enabled engine-data pins the rules the execution META lists, under the
+// invocation's grant; the runtime S3 client is not used.
+export const customRulePinsFor = ({ env = process.env, s3, blobs } = {}) => {
+  if (!env.ENGINE_DATA_FUNCTION) {
+    return ({ rules }) => pinCustomRuleVersions({ s3, bucket: env.ARTIFACTS_BUCKET, rules });
+  }
+  const access = blobs ?? blobAccessFor({ env });
+  return async ({ rules }) => (rules.length ? access.pinCustomRuleVersions() : []);
+};
+
+// The platform sandbox settings, read with the runtime role unless enforced
+// runtime grants stripped its process-table access (RUNTIME_DATA_ACCESS, set by
+// Terraform with that role). Until then an engine-data runtime still reads them,
+// so a payload from a dispatcher not yet sending `agentSandbox` keeps working.
+export const sandboxSettingsReaderFor = ({ env = process.env, ddb } = {}) =>
+  env.RUNTIME_DATA_ACCESS === 'engine_data_only'
+    ? null
+    : () => readSandboxSettings({ ddb, tableName: env.V2_PROCESS_TABLE });
+
+// The invocation's SRT policy: the execution's captured policy (read through the
+// store, never from the payload), or the current settings for drafts and
+// standalone operations. Those take the policy the dispatching control plane
+// resolved (`agentSandbox`), else the settings read with the runtime role; with
+// `readSettings` null (enforced grants) an invocation without one is refused.
+export const createSandboxPreparation =
+  ({ store, readSettings }) =>
+  async (payload) => {
+    const sandbox = await resolveInvocationSandbox({
+      payload,
+      store,
+      readCurrent: async () => {
+        const dispatched = dispatchedSandbox(payload.agentSandbox);
+        if (dispatched) return dispatched;
+        if (!readSettings) {
+          throw new Error('This invocation carries no sandbox configuration');
+        }
+        return captureSandboxSettings(await readSettings());
+      },
+    });
+    if (sandbox.enabled) sandbox.settings = validateSandboxConfig(sandbox.settings);
+    logger.info('invocation sandbox configuration', {
+      command: payload.command,
+      executionId: payload.executionId || payload.intentId,
+      sandboxEnabled: sandbox.enabled,
+      sandboxVersion: sandbox.version ?? null,
+    });
+    return sandbox;
+  };
+
 // Container entry: wire the real commands + clients, then listen on 8080.
 const main = async () => {
   const {
     ddb,
     s3,
-    openGraph,
+    openGraph: openDirectGraph,
     broadcastToIntent,
     sendStageCallbackSuccess,
     sendStageCallbackHeartbeat,
@@ -258,6 +378,7 @@ const main = async () => {
   const { runStage } = await import('./commands/run-stage.js');
   const { createRunStageStart } = await import('./commands/run-stage-start.js');
   const { createInitWsStart } = await import('./commands/init-ws-start.js');
+  const { createNativePrepareStart, nativePrepare } = await import('./commands/native-prepare.js');
   const { createDiscussionAssistStart } = await import('./commands/discussion-assist-start.js');
   const { createComposePlanStart } = await import('./commands/compose-plan-start.js');
   const { createQuorumEditPlanStart } = await import('./commands/quorum-edit-plan-start.js');
@@ -276,54 +397,27 @@ const main = async () => {
   const { capabilities } = await import('./commands/capabilities.js');
   const { managedRuntimeCheck } = await import('./commands/managed-runtime-check.js');
   const { verifyMcp } = await import('./commands/verify-mcp.js');
-  const { loadLibrary, loadBlockBody, loadBlockScript, loadConductor } =
-    await import('./block-loader.js');
+  const { catalogAccessFor } = await import('./block-loader.js');
   const { materializeStage, renderRulesDoc } = await import('./stage-materializer.js');
   const { checkoutRepos } = await import('./workspace.js');
   const { discoverInstalledClis } = await import('./cli/discover.js');
-  const { authenticatedClis, resolveInvocationAgentAuth } = await import('./auth-resolver.js');
 
   const workspaceDir = process.env.V2_WORKSPACE_DIR || '/mnt/workspace';
   const mcpEntry = process.env.V2_MCP_ENTRY || new URL('./mcp/index.js', import.meta.url).pathname;
-  const store = createProcessStore({ ddb, tableName: process.env.V2_PROCESS_TABLE });
+  const store = processStoreFor({ env: process.env, ddb });
+  const { engineData, openGraph, openEngineGraph } = graphAccessFor({
+    env: process.env,
+    openGraph: openDirectGraph,
+  });
+  const graphDeps = { openGraph, openEngineGraph };
+  if (engineData && !process.env.AIDLC_MCP_GATEWAY_URL) {
+    logger.error('engine data is enabled without the MCP Gateway; catalog access disabled');
+  }
+  const catalog = catalogAccessFor({ env: process.env });
+  const customRulePins = customRulePinsFor({ env: process.env, s3 });
   const installedClis = await discoverInstalledClis();
-  const invocationContext = async (payload, authMode) => {
-    const auth = await resolveInvocationAgentAuth({
-      payload,
-      authMode,
-      store,
-      env: process.env,
-    });
-    const credentialSession =
-      auth.credentialSession ??
-      createCredentialSession({
-        env: auth.env,
-        credentialEnvironment: auth.credentialEnvironment,
-        expiresAt: auth.expiresAt,
-        authorizationExpiresAt: auth.authorizationExpiresAt,
-        refresh: auth.refresh,
-      });
-    try {
-      await accountCredentialInvocation({
-        ddb,
-        tableName: process.env.V2_PROCESS_TABLE,
-        session: credentialSession,
-        payload: { ...payload, projectId: auth.projectId },
-        bindings: auth.bindings,
-      });
-    } catch (error) {
-      await credentialSession.release();
-      throw error;
-    }
-    return {
-      ...auth,
-      credentialSession,
-      availableClis: authenticatedClis({
-        installed: installedClis,
-        providers: auth.resolvedProviders,
-      }),
-    };
-  };
+  const invocationContext = (payload, authMode) =>
+    prepareCredentialInvocation({ payload, authMode, store, ddb, env: process.env, installedClis });
 
   // Publish a process-state payload on the intent's realtime channel. The
   // payload carries its own intentId (the command stamps it), so fan-out is keyed
@@ -331,20 +425,20 @@ const main = async () => {
   const broadcast = (payload) => broadcastToIntent(payload?.intentId, payload);
 
   const handlers = {
-    initWs: (p) => initWs(p, { store, openGraph, checkoutRepos, workspaceDir, broadcast }),
+    initWs: (p) => initWs(p, { store, ...graphDeps, checkoutRepos, workspaceDir, broadcast }),
     runStage: (p, context) =>
       runStage(
         { ...p, workspaceDir },
         {
           store,
-          loadLibrary,
-          loadBlockBody,
-          loadBlockScript,
-          loadConductor,
+          loadLibrary: catalog.loadLibrary,
+          loadBlockBody: catalog.loadBlockBody,
+          loadBlockScript: catalog.loadBlockScript,
+          loadConductor: catalog.loadConductor,
           materializeStage,
           renderRulesDoc,
           mcpEntry,
-          openGraph,
+          ...graphDeps,
           availableClis: context.availableClis,
           credentialBindings: context.credentialBindings,
           missingCredentialBindings: context.missingCredentialBindings,
@@ -352,7 +446,7 @@ const main = async () => {
           env: context.env,
         },
       ),
-    inspect: (p) => inspect(p, { openGraph }),
+    inspect: (p) => inspect(p, { ...graphDeps, engineData }),
     capabilities: (p, context) =>
       capabilities(p, {
         env: context.env,
@@ -366,11 +460,11 @@ const main = async () => {
     // WP3: freeze the approved unit DAG into UNITPLAN/UNIT rows + the graph
     // mirror. Dispatched by the orchestrator after the producing stage
     // succeeds (docs/v2-parallel.md).
-    promoteUnits: (p) => promoteUnits(p, { store, openGraph, broadcast }),
+    promoteUnits: (p) => promoteUnits(p, { store, ...graphDeps, broadcast }),
     deriveArtifacts: (p, context) =>
       deriveArtifacts(p, {
         store,
-        openGraph,
+        ...graphDeps,
         broadcast,
         availableClis: context.availableClis,
         env: context.env,
@@ -378,17 +472,21 @@ const main = async () => {
     createWorkflowCheckpoint: (p) =>
       createWorkflowCheckpoint(p, {
         store,
-        openGraph,
-        s3,
-        bucket: process.env.ARTIFACTS_BUCKET,
+        ...graphDeps,
+        pinCustomRuleVersions: customRulePins,
       }),
     // Fan-in PR record: write the opened PR(s) into the graph (the orchestrator
     // has no Neptune access, so it forwards the structured PR data here).
-    recordPr: (p) => recordPr(p, { store, openGraph, broadcast }),
+    recordPr: (p) => recordPr(p, { store, ...graphDeps, broadcast }),
     // Learnings ritual: the human's gate answer becomes a durable
     // project learning here, because the orchestrator has no Neptune access.
-    recordLearning: createRecordLearningHandler({ recordLearning, store, openGraph, broadcast }),
-    recordUnitPr: (p) => recordUnitPr(p, { store, openGraph, broadcast }),
+    recordLearning: createRecordLearningHandler({
+      recordLearning,
+      store,
+      ...graphDeps,
+      broadcast,
+    }),
+    recordUnitPr: (p) => recordUnitPr(p, { store, ...graphDeps, broadcast }),
     // WP5 unit lanes: engine-owned lane git (docs/v2-parallel.md A3). init-lane
     // runs in the lane's own session; merge-lane in the intent session.
     initLane: (p) => initLane({ ...p, workspaceDir }, { store, broadcast }),
@@ -437,10 +535,25 @@ const main = async () => {
       activeJobs: initJobs,
       completedJobs: initCompletedJobs,
     })(p);
+  // The workspace of a native intent. Its directory is on the workspace
+  // storage and follows from the invocation's intent, where every platform
+  // command works in the one `workspaceDir` of its session.
+  const nativePrepareJobs = new Map();
+  const nativePrepareCompletedJobs = new Map();
+  handlers.nativePrepareStart = (p) =>
+    createNativePrepareStart({
+      nativePrepare: (q) => nativePrepare(q, { store, checkoutRepos }),
+      sendCallbackSuccess: sendStageCallbackSuccess,
+      sendCallbackHeartbeat: sendStageCallbackHeartbeat,
+      busy,
+      activeJobs: nativePrepareJobs,
+      completedJobs: nativePrepareCompletedJobs,
+    })(p);
   const discussionJobs = new Map();
   handlers.discussionAssistStart = (p, context) =>
     createDiscussionAssistStart({
-      openGraph,
+      ...graphDeps,
+      engineData,
       store,
       broadcast,
       availableClis: context.availableClis,
@@ -455,8 +568,12 @@ const main = async () => {
   const composeJobs = new Map();
   handlers.composePlanStart = (p, context) =>
     createComposePlanStart({
-      openGraph,
+      ...graphDeps,
       store,
+      loadLibraryFn: catalog.loadLibrary,
+      loadBlockBodyFn: catalog.loadBlockBody,
+      listMergedBlocksFn: catalog.listMergedBlocks,
+      listReleaseBlocksFn: catalog.listReleaseBlocks,
       broadcast,
       availableClis: context.availableClis,
       env: context.env,
@@ -469,7 +586,7 @@ const main = async () => {
   const quorumPlanJobs = new Map();
   handlers.quorumEditPlanStart = (p, context) =>
     createQuorumEditPlanStart({
-      openGraph,
+      ...graphDeps,
       store,
       broadcast,
       availableClis: context.availableClis,
@@ -482,7 +599,7 @@ const main = async () => {
   const quorumApplyJobs = new Map();
   handlers.quorumEditApplyStart = (p, context) =>
     createQuorumEditApplyStart({
-      openGraph,
+      ...graphDeps,
       store,
       broadcast,
       availableClis: context.availableClis,
@@ -496,7 +613,7 @@ const main = async () => {
   // Ops remediation: reconstruct lost structured blocks (see command header).
   handlers.repairStructure = (p, context) =>
     repairStructure(p, {
-      openGraph,
+      ...graphDeps,
       store,
       broadcast,
       availableClis: context.availableClis,
@@ -516,21 +633,10 @@ const main = async () => {
     handlers,
     busy,
     prepareInvocation: invocationContext,
-    prepareSandbox: async (payload) => {
-      const sandbox = await resolveInvocationSandbox({
-        payload,
-        store,
-        readSettings: () => readSandboxSettings({ ddb, tableName: process.env.V2_PROCESS_TABLE }),
-      });
-      if (sandbox.enabled) sandbox.settings = validateSandboxConfig(sandbox.settings);
-      logger.info('invocation sandbox configuration', {
-        command: payload.command,
-        executionId: payload.executionId || payload.intentId,
-        sandboxEnabled: sandbox.enabled,
-        sandboxVersion: sandbox.version ?? null,
-      });
-      return sandbox;
-    },
+    prepareSandbox: createSandboxPreparation({
+      store,
+      readSettings: sandboxSettingsReaderFor({ env: process.env, ddb }),
+    }),
   });
   server.listen(8080, '0.0.0.0', () => logger.info('listening on 0.0.0.0:8080'));
 };

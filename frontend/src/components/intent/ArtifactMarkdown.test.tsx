@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor } from '@/test/query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import mermaid from 'mermaid';
 import { ArtifactMarkdown, PreviewReferenceText } from '@/components/intent/ArtifactMarkdown';
@@ -29,6 +29,19 @@ describe('ArtifactMarkdown', () => {
       expect.stringMatching(/^mermaid-/),
       'graph TD\n  A-->B',
     );
+  });
+
+  it('lets a wide table scroll sideways inside its own block', () => {
+    render(
+      <ArtifactMarkdown
+        content={
+          '| Need | Method |\n| --- | --- |\n| List | `getParameterByType`, `getParameterById` |'
+        }
+      />,
+    );
+    const table = screen.getByRole('table');
+    expect(table.parentElement).toHaveClass('overflow-x-auto', 'max-w-full');
+    expect(screen.getByRole('cell', { name: /getParameterByType/ })).toBeInTheDocument();
   });
 
   it('keeps non-Mermaid code fences as code blocks', () => {

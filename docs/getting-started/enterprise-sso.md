@@ -46,13 +46,75 @@ account-switch/sign-out flow or an isolated browser profile.
 ## Role and access mapping
 
 Provider configuration can map exact, case-sensitive values from one external
-claim to platform roles. This release supports `platform-admin`; future roles
-are added centrally in `config/platform-roles.json`.
+claim to `platform-admin` and the fixed business-role catalog. Only
+`platform-admin` becomes a Cognito platform group.
+
+### The source attribute (`claims.roles`)
+
+Set `claims.roles` to the exact OIDC claim or SAML attribute containing your
+groups or roles, and configure the IdP to send it. Only one attribute is read per
+provider. Cognito stores its values in `custom:sso_roles` at federated sign-in;
+both platform and business-role mappings use those values.
+
+### Business-role mappings
+
+Business roles (Developer, Architect, QA / Tester, …) describe delivery
+responsibilities in spaces. Platform Admins map IdP values to business roles in
+**Platform Admin → Users → Business roles → SSO mappings**. You can also define a
+baseline in each provider's Terraform `role_mappings`:
+
+```hcl
+role_mappings = {
+  "platform-admin" = ["<ADMIN_GROUP_OBJECT_ID>"]
+  developer        = ["<DEVELOPER_GROUP_OBJECT_ID>"]
+  architect        = ["<ARCHITECT_GROUP_OBJECT_ID>"]
+  "qa-tester"      = []
+}
+```
+
+Use stable IDs: `product-owner`, `business-analyst`, `architect`, `ux-ui-designer`,
+`developer`, `qa-tester`, `security-compliance`, `operations-devops`, and
+`delivery-manager`. In the installer provider JSON, the same map is named
+`roleMappings`. An empty business-role list grants nothing from Terraform.
+
+Terraform values and UI additions combine. Terraform values appear read-only;
+change them in configuration. Redeploying preserves UI additions, and removing a
+UI addition does not remove a value also defined in Terraform.
+
+Enter exact, case-sensitive IdP values, such as Entra group object IDs. The app
+does not validate them against the IdP. Any matching value grants the business
+role; a value can map to several roles. Saved mappings take effect on the next
+role calculation; changes to a user's IdP groups require a new federated sign-in.
+
+**Configure the IdP to always send the source attribute, even when it is empty.**
+Cognito keeps the stored value when a sign-in omits the attribute, so a user
+removed from their last group would keep that group, and with it their platform
+roles, business roles, and `requiredClaimValues` access, until the attribute is
+sent again. Some IdPs omit a group claim when the user has no group; check this
+before relying on group removal.
+
+Each federated sign-in records the user's raw values in the access table, and
+roles are calculated from that copy, including for members who are not signed
+in. A user who no longer has a required value keeps no SSO business roles. Token
+refreshes do not update the copy; if it cannot be saved, the sign-in fails. The
+first deployment of this behavior copies existing users' values from Cognito.
+Changing or removing a provider's source attribute (`claims.roles`) invalidates
+the recorded values until each member signs in again; mapping changes for the
+same attribute apply immediately.
+
+Business roles apply within an existing space membership. When stage role enforcement is on in a space,
+these roles determine who can edit and decide on a stage. Each space follows the platform default
+until a Space Owner changes **Enforce business roles** in **Space Settings → Members**.
+The `platform-admin` mapping and `requiredClaimValues` access gate remain in the
+provider file.
+
+Space Owners can add business roles locally and exclude inherited SSO roles per
+space (see [the spaces guide](../using-the-platform/projects.md)).
 
 For a federated user:
 
 - The external claim is authoritative on every fresh federated sign-in.
-- Cognito group membership is replaced in the issued token by the mapped roles.
+- Cognito group membership is replaced in the issued token by mapped platform roles.
   Manually adding a federated user to `platform-admin` does not grant that role.
 - Cognito requires mapped claims to use app-client-writable attributes. Hosted
   SSO sessions omit Cognito's self-service scope, so federated users cannot
@@ -60,7 +122,8 @@ For a federated user:
 - `requiredClaimValues` is an optional, independent access gate. When configured,
   every user, including an administrator, must have at least one required value.
 - Role and access changes at the IdP take effect after platform logout and a new
-  federated sign-in. Refresh tokens are valid for one day in SSO-enabled modes.
+  federated sign-in. Refresh tokens are valid for one day in SSO-enabled modes
+  unless configured otherwise; see [Token lifetimes](#token-lifetimes).
 - The Admin user list marks these roles **Managed by `<provider>`** and read-only.
 
 Local Cognito users keep their normal Cognito groups. In `sso-only` mode, the
@@ -74,6 +137,52 @@ address or upstream username. A federated user must complete one successful
 sign-in before appearing in **Space Settings → Members**. The member picker
 labels local Cognito accounts separately from enterprise identities and excludes
 identities that are disabled or do not pass the configured access gate.
+
+## Token lifetimes
+
+After every sign-in, local or federated, Cognito issues the tokens the web app
+uses. Their lifetimes decide how often the web app must refresh its session,
+when a new sign-in is required, and how long a user removed at the identity
+provider keeps access. When your organization's identity policy caps
+session or token lifetimes, set them in the environment's `.tfvars`:
+
+```hcl
+auth_access_token_validity_minutes = 60 # 5-1440
+auth_id_token_validity_minutes     = 60 # 5-1440
+auth_refresh_token_validity_hours  = 24 # 1-87600
+```
+
+| Variable                             | Default                                     |
+| ------------------------------------ | ------------------------------------------- |
+| `auth_access_token_validity_minutes` | 60                                          |
+| `auth_id_token_validity_minutes`     | 60                                          |
+| `auth_refresh_token_validity_hours`  | 24 with enterprise SSO, 168 in `local` mode |
+
+- The web app resolves the Cognito session before every API request and every
+  realtime connection, and sends the ID token. Amplify refreshes expired ID and
+  access tokens with the refresh token, so shorter values add token refreshes
+  but do not sign users out.
+- The refresh token lifetime is how long after a sign-in Cognito permits
+  refreshes. When it ends, the web app can no longer refresh and the user must
+  sign in again. Refresh expiry is not a hard session cap: it stops future
+  refreshes but does not invalidate tokens already issued.
+  - An ID token issued by a refresh just before the deadline stays valid for the
+    full ID token lifetime. A session can therefore keep working for up to the
+    refresh token lifetime plus the ID token lifetime after sign-in.
+  - Realtime connections are authorized when they open. The web app reconnects
+    before its ten-minute realtime scope token expires, and reconnecting
+    requires a valid ID token, but the servers do not close a connection that
+    is already open when its tokens expire.
+- Lifetimes are not revocation. A Cognito refresh does not check the identity
+  provider again, so a user disabled or removed there keeps refreshing until
+  the refresh token expires, then keeps using the last ID token until it
+  expires. Access after a removal can therefore last up to the refresh token
+  lifetime plus the ID token lifetime. Size both for the longest access you
+  accept after a removal.
+- The values apply to the single app client, so they also cover local Cognito
+  accounts in `hybrid` mode.
+- A change applies to tokens issued after the next apply. Tokens already issued
+  keep their original expiry.
 
 ## Bootstrap sequence
 

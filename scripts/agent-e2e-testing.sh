@@ -6,6 +6,9 @@
 # Usage:
 #   BEDROCK_API_KEY=... KIRO_API_KEY=... ./scripts/agent-e2e-testing.sh
 #   ./scripts/agent-e2e-testing.sh --sandbox  # image tests, no credentials needed
+#   # Claude Code through a Bedrock gateway; BEDROCK_API_KEY is then the gateway key:
+#   BEDROCK_GATEWAY_URL=https://gateway.example.com BEDROCK_API_KEY=... E2E_CLIS=claude \
+#     ./scripts/agent-e2e-testing.sh
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -16,6 +19,8 @@ CODEX_MODEL="${CODEX_MODEL:-openai.gpt-5.5}"
 E2E_CLIS="${E2E_CLIS:-claude,kiro,opencode,codex}"
 KEEP_E2E="${KEEP_E2E:-0}"
 BEDROCK_TOKEN="${BEDROCK_API_KEY:-${AWS_BEARER_TOKEN_BEDROCK:-}}"
+BEDROCK_GATEWAY_URL="${BEDROCK_GATEWAY_URL:-}"
+BEDROCK_GATEWAY_DISABLE_CONTENT_TYPE_GUARD="${BEDROCK_GATEWAY_DISABLE_CONTENT_TYPE_GUARD:-}"
 RUN_ID="$(date +%Y%m%d%H%M%S)-$$"
 LABEL="aidlc.e2e=$RUN_ID"
 NETWORK="aidlc-e2e-$RUN_ID"
@@ -121,6 +126,13 @@ preflight() {
     [ -n "$BEDROCK_TOKEN" ] ||
       fail "BEDROCK_API_KEY (or AWS_BEARER_TOKEN_BEDROCK) is required"
   fi
+  if [ -n "$BEDROCK_GATEWAY_URL" ]; then
+    [[ "$BEDROCK_GATEWAY_URL" =~ ^https:// ]] || fail "BEDROCK_GATEWAY_URL must be an HTTPS URL"
+    # A gateway key must never reach a CLI that calls AWS endpoints.
+    if is_selected opencode || is_selected codex; then
+      fail "OpenCode and Codex cannot use a Bedrock gateway; set E2E_CLIS=claude (or claude,kiro)"
+    fi
+  fi
   if is_selected kiro; then
     [ -n "${KIRO_API_KEY:-}" ] || fail "KIRO_API_KEY is required"
   fi
@@ -198,6 +210,11 @@ container_args() {
     --env "V2_QUESTION_PARK_GRACE_MS=300" \
     --env "E2E_SECRET_FILE=/run/secrets/aidlc-e2e.env" \
     --volume "$SECRET_FILE:/run/secrets/aidlc-e2e.env:ro"
+  if [ -n "$BEDROCK_GATEWAY_URL" ]; then
+    printf '%s\n' --env "BEDROCK_GATEWAY_URL=$BEDROCK_GATEWAY_URL"
+    [ -n "$BEDROCK_GATEWAY_DISABLE_CONTENT_TYPE_GUARD" ] && printf '%s\n' \
+      --env "BEDROCK_GATEWAY_DISABLE_CONTENT_TYPE_GUARD=$BEDROCK_GATEWAY_DISABLE_CONTENT_TYPE_GUARD"
+  fi
   for proxy_name in $DOCKER_PROXY_VARIABLES; do
     [ -n "${!proxy_name:-}" ] && printf '%s\n' --env "$proxy_name"
   done
@@ -316,31 +333,65 @@ print_summary() {
 }
 
 run_sandbox_tests() {
-  local test_case enabled policy helper name rc
+  local test_case enabled policy helper name rc storage
   local fixture="/opt/agentcore/test/fixtures/sandbox-integration.mjs"
+  local scope_fixture="/opt/agentcore/test/fixtures/workspace-scope-integration.mjs"
+  # The scope fixture clones from a Git server of its own in the container.
+  local git_server="/opt/agentcore/test/git-http-server.js"
+  # A file system of its own at /mnt/aidlc stands for the native workspace
+  # storage. Docker mounts a tmpfs noexec unless told otherwise.
+  local storage_mount="/mnt/aidlc:rw,exec,uid=1000,gid=1000,mode=0700"
+  local -a mount
   mkdir -p "$LOG_DIR"
-  for test_case in false:starter true:starter true:restricted-unix true:restrictive; do
-    enabled="${test_case%%:*}"
-    policy="${test_case#*:}"
-    for helper in capture stream; do
-      name="aidlc-e2e-sandbox-${enabled}-${policy}-${helper}-${RUN_ID}"
-      log "Sandbox enabled=$enabled, $policy policy, $helper helper"
-      # These local Docker options allow SRT to create its Linux namespaces.
-      docker run --platform linux/arm64 --name "$name" --label "$LABEL" \
-        --security-opt seccomp=unconfined --security-opt systempaths=unconfined \
-        --volume "$ROOT/lambda/agentcore/test/fixtures/sandbox-integration.mjs:$fixture:ro" \
-        --entrypoint node "$IMAGE" "$fixture" "$enabled" "$helper" "$policy"
-      rc=$?
-      docker logs "$name" >"$LOG_DIR/sandbox-${enabled}-${policy}-${helper}.log" 2>&1 || true
-      if [ "$rc" -eq 0 ]; then
-        printf 'PASS: sandbox enabled=%s, %s policy, %s helper\n' "$enabled" "$policy" "$helper"
-        docker rm "$name" >/dev/null 2>&1 || true
-      else
-        printf 'FAIL: sandbox enabled=%s, %s policy, %s helper\n' "$enabled" "$policy" "$helper" >&2
-        OVERALL_FAIL=1
-      fi
+  # The same cases on a runtime without the storage and on one with it: apart
+  # from the storage being hidden, the sandbox behaves the same.
+  for storage in without with; do
+    mount=()
+    [ "$storage" = "with" ] && mount=(--tmpfs "$storage_mount")
+    for test_case in false:starter true:starter true:files-disabled true:restricted-unix true:restrictive; do
+      enabled="${test_case%%:*}"
+      policy="${test_case#*:}"
+      for helper in capture stream; do
+        name="aidlc-e2e-sandbox-${storage}-${enabled}-${policy}-${helper}-${RUN_ID}"
+        log "Sandbox enabled=$enabled, $policy policy, $helper helper, $storage workspace storage"
+        # These local Docker options allow SRT to create its Linux namespaces.
+        docker run --platform linux/arm64 --name "$name" --label "$LABEL" \
+          --security-opt seccomp=unconfined --security-opt systempaths=unconfined \
+          ${mount[@]+"${mount[@]}"} \
+          --volume "$ROOT/lambda/agentcore/test/fixtures/sandbox-integration.mjs:$fixture:ro" \
+          --entrypoint node "$IMAGE" "$fixture" "$enabled" "$helper" "$policy"
+        rc=$?
+        docker logs "$name" >"$LOG_DIR/sandbox-${storage}-storage-${enabled}-${policy}-${helper}.log" 2>&1 || true
+        if [ "$rc" -eq 0 ]; then
+          printf 'PASS: sandbox enabled=%s, %s policy, %s helper, %s workspace storage\n' \
+            "$enabled" "$policy" "$helper" "$storage"
+          docker rm "$name" >/dev/null 2>&1 || true
+        else
+          printf 'FAIL: sandbox enabled=%s, %s policy, %s helper, %s workspace storage\n' \
+            "$enabled" "$policy" "$helper" "$storage" >&2
+          OVERALL_FAIL=1
+        fi
+      done
     done
   done
+
+  name="aidlc-e2e-workspace-scope-${RUN_ID}"
+  log "Workspace scope on a runtime with the workspace storage"
+  docker run --platform linux/arm64 --name "$name" --label "$LABEL" \
+    --security-opt seccomp=unconfined --security-opt systempaths=unconfined \
+    --tmpfs "$storage_mount" \
+    --volume "$ROOT/lambda/agentcore/test/fixtures/workspace-scope-integration.mjs:$scope_fixture:ro" \
+    --volume "$ROOT/lambda/agentcore/test/git-http-server.js:$git_server:ro" \
+    --entrypoint node "$IMAGE" "$scope_fixture"
+  rc=$?
+  docker logs "$name" >"$LOG_DIR/workspace-scope.log" 2>&1 || true
+  if [ "$rc" -eq 0 ]; then
+    printf 'PASS: workspace scope\n'
+    docker rm "$name" >/dev/null 2>&1 || true
+  else
+    printf 'FAIL: workspace scope\n' >&2
+    OVERALL_FAIL=1
+  fi
 }
 
 if [ "${1:-}" = "--sandbox" ]; then

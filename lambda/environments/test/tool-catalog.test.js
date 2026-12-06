@@ -52,10 +52,10 @@ describe('managed tool catalog', () => {
     ]);
     expect(SYSTEM_TOOL_TEMPLATES.map((tool) => tool.version.version)).toEqual([
       '21.0.8',
-      '1.24.6',
-      '1.89.0',
-      '3.9.11',
-      '9.0.0',
+      '1.27.4',
+      '1.100.0',
+      '3.9.16',
+      '9.9.3',
     ]);
     expect(javaTemplate.version.source.expectedChecksum).toMatchObject({
       algorithm: 'sha256',
@@ -69,6 +69,7 @@ describe('managed tool catalog', () => {
       'https://go.dev/dl/?mode=json&include=all',
     );
     expect(rustTemplate.version.installer.script).toContain('--components="$components"');
+    expect(rustTemplate.version.installer.script).toContain('--no-same-owner');
     expect(rustTemplate.version.installer.script).toContain(
       'staging="$TOOL_OUTPUT/.rust-installer"',
     );
@@ -117,6 +118,39 @@ describe('managed tool catalog', () => {
         },
       }),
     ).toThrow('Invalid tool version definition');
+  });
+
+  it.each([mavenTemplate, gradleTemplate])(
+    'requires the java dependency for $toolId versions',
+    (template) => {
+      expect(normalizeToolVersionDefinition(template.version).dependencies).toEqual(['java']);
+      for (const dependencies of [undefined, [], ['go']]) {
+        let error;
+        try {
+          normalizeToolVersionDefinition({ ...template.version, dependencies });
+        } catch (caught) {
+          error = caught;
+        }
+        expect(error).toMatchObject({
+          statusCode: 400,
+          issues: [
+            {
+              path: 'dependencies',
+              message: `${template.toolId} tools require the java dependency`,
+            },
+          ],
+        });
+      }
+    },
+  );
+
+  it('keys the java requirement on the verification preset, not the family name', () => {
+    const generic = normalizeToolVersionDefinition({
+      ...mavenTemplate.version,
+      dependencies: [],
+      verification: { ...mavenTemplate.version.verification, preset: 'generic' },
+    });
+    expect(generic.dependencies).toEqual([]);
   });
 
   it('generates a credentialless sandbox, archive inspection, SBOM, and networkless verifier', async () => {
@@ -178,6 +212,12 @@ describe('managed tool catalog', () => {
       'publisher checksum evidence exceeds 4 MiB',
     );
     expect(context.files['Dockerfile.tool']).toContain('/opt/tool-metadata/sbom.spdx.json');
+    expect(context.files['install.sh']).toContain(
+      'tar -xzf "$TOOL_SOURCE" -C "$TOOL_OUTPUT" --strip-components=1 --no-same-owner',
+    );
+    expect(context.files['install.sh']).toContain(
+      'tar -xJf "$TOOL_SOURCE" -C "$TOOL_OUTPUT" --strip-components=1 --no-same-owner',
+    );
     expect(context.manifest).toMatchObject({
       coreImageDigest: `sha256:${'a'.repeat(64)}`,
       runtimeCompatibilityVersion: '1',

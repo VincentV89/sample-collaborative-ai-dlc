@@ -1,6 +1,8 @@
 import type { AidlcSettingValue } from '../lib/aidlcSettings';
-import { api } from './api';
-import type { AgentCli } from './projects';
+import { api, type ApiGetOptions } from './api';
+import { refreshAfterWrite } from '../lib/afterWrite';
+import { qk } from '../lib/queryKeys';
+import type { AgentCli, ConversationLanguage } from './projects';
 import type { AgentCredentialSource } from './agents';
 
 // AI-DLC v2 intents — the v2 unit of work (the v1 sprint analog). An intent
@@ -72,7 +74,6 @@ export interface MethodologyReleasePin {
 
 export interface IntentResumeRequired {
   humanTaskId: string;
-  callbackId: string;
   answeredAt: string | null;
 }
 
@@ -81,6 +82,12 @@ export interface Intent {
   id: string;
   executionId: string;
   projectId: string;
+  // Present on a native intent only: it runs the AI-DLC methodology itself
+  // instead of the platform's stage engine, so it has no workflow, scope,
+  // release or stage plan. A platform intent carries neither field.
+  engine?: 'native';
+  // The repository that holds AI-DLC's framework files and records.
+  primaryRepo?: string;
   title: string | null;
   prompt: string | null;
   status: IntentStatus;
@@ -90,6 +97,7 @@ export interface Intent {
   // from this map falls back to `baseBranch`, then to its own actual default
   // branch. null when the caller didn't override anything (the common case).
   baseBranches: Record<string, string> | null;
+  sparseCheckout?: Record<string, string[]> | null;
   repos: string[] | null;
   // Per-repository provider override ({ [repoUrl or repo slug]: provider }).
   // Present for mixed-provider projects; `gitProvider` remains the fallback.
@@ -102,6 +110,7 @@ export interface Intent {
   aidlcRepoRef?: string | null;
   // Per-intent AI-DLC release pin; null/absent on unpinned (legacy) intents.
   methodologyRelease?: MethodologyReleasePin | null;
+  methodologyReleaseTest?: boolean;
   scope: string | null;
   currentPhase: string | null;
   currentStage: string | null;
@@ -138,6 +147,8 @@ export interface Intent {
   // field above, which is the unit-lane ladder's per-section decision.
   constructionGateAutonomy?: 'gated' | 'autonomous' | null;
   prStrategy?: 'intent-pr' | 'pr-per-unit' | null;
+  // Effective lane sync policy snapshotted at create (shared/lane-sync-policy.js).
+  laneSyncPolicy?: 'none' | 'before-stage' | null;
   // Per-intent stage skipping (shared/stage-skip.js): the effective mode
   // snapshotted at create and the CONDITIONAL stages deselected at create.
   stageSkipping?: 'enabled' | 'disabled' | null;
@@ -157,6 +168,12 @@ export interface Intent {
   // The settings the saved selection does not author, named by the save that
   // dropped them so the page can say which choice a scope change withdrew.
   aidlcSettingsDropped?: string[];
+  // The invalid conversation language a save carried and did not apply (#784),
+  // as the server's reason. The returned `conversationLanguage` is what stays.
+  conversationLanguageDropped?: string;
+  // Conversation language for agent prose (#784), snapshotted from the space
+  // at create and editable while DRAFT. Absent for an intent that has none.
+  conversationLanguage?: ConversationLanguage | null;
   source: IntentSource | null;
   // Non-fatal plan warnings snapshotted at create: the selected scope resolves
   // to a runnable but DEGRADED plan (required inputs whose producer stage is
@@ -165,6 +182,7 @@ export interface Intent {
   planWarnings?: PlanWarning[] | null;
   attachments?: IntentAttachment[];
   attachmentRevision?: number;
+  gateAttachmentsSupported?: boolean;
   createdAt: string | null;
   updatedAt: string | null;
   completedAt: string | null;
@@ -175,12 +193,16 @@ export interface Intent {
 
 export interface IntentAttachment {
   attachmentId: string;
+  humanTaskId?: string;
+  /** Position in the owning gate's questions; omitted/null means the whole gate. */
+  questionIndex?: number | null;
   filename: string;
   mimeType: string;
   size: number;
   s3Key: string;
   s3VersionId: string;
   uploadedBy: string;
+  uploadedByName?: string | null;
   uploadedAt: string;
   source?: IntentSource & {
     attachmentId: string;
@@ -362,6 +384,7 @@ export interface GateFinding {
 // JSON string when kind === 'question' — parsed into the QuestionEditor shape
 // by the IntentView.
 export interface IntentGate {
+  attachments?: IntentAttachment[];
   humanTaskId: string;
   stageInstanceId: string | null;
   // Unit lane attribution (docs/v2-parallel.md WP4); null outside lanes.
@@ -467,6 +490,10 @@ export interface IntentMetric {
   // stage row) and its computed cost. Absent on legacy rows without a model.
   model?: string | null;
   cost?: MetricCost | null;
+  // Measured from the CLI's own usage report (absent on older samples).
+  measured?: boolean;
+  // A lower bound: the CLI ended without its usage report.
+  incomplete?: boolean;
 }
 
 export interface IntentOutput {
@@ -546,6 +573,10 @@ export interface SensorDetail {
   files?: SensorFileDiagnostic[];
   filesOmitted?: number;
   omissionReason?: string;
+  // A unit-lane reviewer's findings owned by other units or a shared contract.
+  // Recorded in full here (the timeline event carries only a bounded excerpt);
+  // not counted towards the verdict and never sent to the author.
+  crossUnitFindings?: string;
   [key: string]: unknown;
 }
 
@@ -587,7 +618,25 @@ export interface IntentArtifact {
   summaryGist?: string | null;
   summaryClaims?: string[] | null;
   enrichmentModel?: string | null;
+  // Loaded separately from the intent detail (GET .../artifacts): undefined
+  // until fetched, null when the artifact has no body (or it was too large).
+  content?: string | null;
+  // Set when the body could not be shown: too large to page, or the fetch failed.
+  contentUnavailable?: 'too_large' | 'error';
+  // Opaque key pairing this head with its body (ids can repeat across lanes).
+  contentKey?: string;
+}
+
+export interface IntentArtifactContent {
+  id: string;
+  contentKey?: string;
   content: string | null;
+  contentOmitted?: 'too_large';
+}
+
+export interface IntentArtifactContentPage {
+  artifacts: IntentArtifactContent[];
+  nextCursor: string | null;
 }
 
 export interface ArtifactVersionSummary {
@@ -743,6 +792,7 @@ export interface IntentActivityEvent {
   timestamp: string;
   humanTaskId?: string;
   questions?: string | null;
+  attachments?: IntentAttachment[];
   answer?: unknown;
   answeredBy?: string | null;
   answeredByName?: string | null;
@@ -751,7 +801,11 @@ export interface IntentActivityEvent {
   // fields the timeline renders. Kept to a whitelist rather than the whole
   // object: `detail` carries agent text and ids the feed has no business
   // shipping to the browser.
-  detail?: { round?: number | null; maxRounds?: number | null } | null;
+  detail?: {
+    round?: number | null;
+    maxRounds?: number | null;
+    artifactId?: string;
+  } | null;
 }
 
 // Unit lanes (docs/v2-parallel.md WP4): the promoted UNITPLAN scheduling
@@ -922,6 +976,8 @@ export interface IntentDelivery {
     status: string;
     reason?: string;
     retryable?: boolean;
+    prState?: string;
+    conflictingPrUrls?: string[];
     pr?: { prUrl: string; prNumber: string | number; branch: string; baseBranch: string | null };
   }[];
 }
@@ -945,6 +1001,15 @@ export interface IntentRepairResult {
 }
 
 export interface CreateIntentInput {
+  // 'native' creates a native intent, which the backend accepts only while the
+  // platform's native-execution flag is enabled. It refuses the plan inputs
+  // below for it: scope, skipStageIds, composedGrid, aidlcSettings, the release
+  // fields, constructionGateAutonomy and sparseCheckout. Omit for a platform
+  // intent.
+  engine?: 'native';
+  // The primary repository of a native intent, one of the space's repository
+  // URLs. Required when the space has several.
+  primaryRepo?: string;
   title?: string;
   prompt?: string;
   branch?: string;
@@ -953,6 +1018,7 @@ export interface CreateIntentInput {
   // pick a different base per repo on a multi-repo project. A repo omitted
   // here falls back to `baseBranch`, then to its own actual default branch.
   baseBranches?: Record<string, string>;
+  sparseCheckout?: Record<string, string[]>;
   scope?: string;
   // Per-intent stage deselection (only accepted when stage skipping is
   // enabled for the project): CONDITIONAL stage ids to skip for this run.
@@ -968,6 +1034,8 @@ export interface CreateIntentInput {
   // selectable releases are accepted; 400 codes: release_not_selectable,
   // release_not_found, release_selection_disabled. Omit for legacy behaviour.
   methodologyReleaseId?: string;
+  // Admin-only test of a qualified release, including hidden versions.
+  methodologyReleaseTest?: boolean;
   // Freeze the construction autonomy grant at create: 'autonomous' lets the run
   // complete the construction stage gates after the first one without stopping
   // (failures, Plan Approval and blocking findings still halt). Omit — or send
@@ -992,6 +1060,7 @@ export interface CreateIntentInput {
 // formatResumeAnswer parses. `steering` optionally rides a course correction on
 // the answer — injected into the resumed conversation right after it.
 export interface GateAnswer {
+  attachmentIds?: string[];
   status?: 'answered' | 'approved' | 'rejected';
   answer?: unknown;
   steering?: string;
@@ -1145,6 +1214,7 @@ export interface IntentAuditPromptContext {
 }
 
 export interface IntentAudit {
+  completion?: IntentDetail['unitCompletion'];
   environment: IntentEnvironmentSnapshot | null;
   summary: {
     stageCount: number;
@@ -1176,21 +1246,43 @@ export interface IntentAudit {
   advisories: IntentAuditAdvisory[];
 }
 
+const withOptions = <T>(path: string, options?: ApiGetOptions) =>
+  options ? api.get<T>(path, options) : api.get<T>(path);
+
+// Writes that add, remove or re-status an intent make every cached view of the
+// space's list (qk.projectIntents and its status supplements) outdated.
+// A rejected intent write changes no list, so only success refreshes it.
+const listWrite = <T>(projectId: string, request: Promise<T>): Promise<T> =>
+  request.then((result) => {
+    refreshAfterWrite(qk.projectIntents(projectId));
+    return result;
+  });
+
 export const intentsService = {
-  list: (projectId: string, status?: IntentStatus) =>
-    api.get<Intent[]>(`/projects/${projectId}/intents${status ? `?status=${status}` : ''}`),
-  get: (projectId: string, intentId: string) =>
-    api.get<IntentDetail>(`/projects/${projectId}/intents/${intentId}`),
+  // `options.signal` lets the query cache cancel the read;
+  // omitted, the request is exactly the plain GET.
+  list: (projectId: string, status?: IntentStatus, options?: ApiGetOptions) =>
+    withOptions<Intent[]>(
+      `/projects/${projectId}/intents${status ? `?status=${status}` : ''}`,
+      options,
+    ),
+  // Artifact bodies are paged separately (artifactContents).
+  get: (projectId: string, intentId: string, options?: ApiGetOptions) =>
+    withOptions<IntentDetail>(
+      `/projects/${projectId}/intents/${intentId}?artifactContent=separate`,
+      options,
+    ),
   projectMetrics: (projectId: string) =>
     api.get<ProjectMetrics>(`/projects/${projectId}/intents/metrics`),
-  graph: (projectId: string, intentId: string) =>
-    api.get<IntentKnowledgeGraph>(`/projects/${projectId}/intents/${intentId}/graph`),
-  audit: (projectId: string, intentId: string) =>
-    api.get<IntentAudit>(`/projects/${projectId}/intents/${intentId}/audit`),
+  graph: (projectId: string, intentId: string, options?: ApiGetOptions) =>
+    withOptions<IntentKnowledgeGraph>(`/projects/${projectId}/intents/${intentId}/graph`, options),
+  audit: (projectId: string, intentId: string, options?: ApiGetOptions) =>
+    withOptions<IntentAudit>(`/projects/${projectId}/intents/${intentId}/audit`, options),
   // Lazy agent transcript (the detail DTO carries no outputs). `stageInstanceId`
   // scopes to one pane — the literal "intent" is the stage-less workspace/init
   // bucket; `afterSeq` fetches only chunks emitted after a known sequence, and
-  // the response's `cursor` is the afterSeq to send next.
+  // the response's `cursor` is the afterSeq to send next. `more` means the
+  // response is one page of a longer transcript.
   outputs: (
     projectId: string,
     intentId: string,
@@ -1200,10 +1292,17 @@ export const intentsService = {
     if (params.stageInstanceId !== undefined) qs.set('stageInstanceId', params.stageInstanceId);
     if (params.afterSeq !== undefined) qs.set('afterSeq', String(params.afterSeq));
     const suffix = qs.size > 0 ? `?${qs.toString()}` : '';
-    return api.get<{ outputs: IntentOutput[]; cursor?: number }>(
+    return api.get<{ outputs: IntentOutput[]; cursor?: number; more?: boolean }>(
       `/projects/${projectId}/intents/${intentId}/outputs${suffix}`,
     );
   },
+  // Current artifact bodies, paged (the detail DTO carries none).
+  artifactContents: (projectId: string, intentId: string, cursor?: string | null) =>
+    api.get<IntentArtifactContentPage>(
+      `/projects/${projectId}/intents/${intentId}/artifacts${
+        cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''
+      }`,
+    ),
   unitReviewComments: (
     projectId: string,
     intentId: string,
@@ -1225,7 +1324,7 @@ export const intentsService = {
       { comments },
     ),
   create: (projectId: string, input: CreateIntentInput) =>
-    api.post<Intent>(`/projects/${projectId}/intents`, input),
+    listWrite(projectId, api.post<Intent>(`/projects/${projectId}/intents`, input)),
   // DRAFT-only header edit (the collaborative draft page's auto-save target):
   // title/prompt/scope/composedGrid/skipStageIds. 409 once the intent starts.
   draftEditState: (projectId: string, intentId: string) =>
@@ -1253,6 +1352,13 @@ export const intentsService = {
       // body as the selection they belong to (400
       // `selection_required_with_settings` otherwise). `null` clears them.
       aidlcSettings?: Record<string, AidlcSettingValue> | null;
+      // A raw BCP 47 tag; the server re-resolves the display names. `null`
+      // clears the intent's language (no instruction), DRAFT only.
+      conversationLanguage?: string | null;
+      // Native drafts only: the model per CLI. A model id sets it, `null`
+      // removes it, and a CLI left out keeps its model. A platform draft
+      // ignores the field.
+      cliModels?: Partial<Record<AgentCli, string | null>>;
     },
   ) => api.patch<Intent>(`/projects/${projectId}/intents/${intentId}`, patch),
   // ── Composer (Adaptive Workflows) ──
@@ -1269,17 +1375,35 @@ export const intentsService = {
       agentCli?: AgentCli;
     } = {},
   ) => api.post<ComposeSession>(`/projects/${projectId}/intents/${intentId}/compose`, input),
-  listComposes: (projectId: string, intentId: string) =>
-    api.get<{ composes: ComposeSession[] }>(`/projects/${projectId}/intents/${intentId}/composes`),
+  listComposes: (projectId: string, intentId: string, options?: ApiGetOptions) => {
+    const path = `/projects/${projectId}/intents/${intentId}/composes`;
+    return options
+      ? api.get<{ composes: ComposeSession[] }>(path, options)
+      : api.get<{ composes: ComposeSession[] }>(path);
+  },
   // Presigned PUT for an external analysis report (report-mode input).
   composeReportUpload: (projectId: string, intentId: string) =>
     api.post<{ uploadUrl: string; key: string; expiresIn: number }>(
       `/projects/${projectId}/intents/${intentId}/compose-report-upload`,
       {},
     ),
-  attachments: (projectId: string, intentId: string) =>
+  attachments: (projectId: string, intentId: string, options?: ApiGetOptions) => {
+    const path = `/projects/${projectId}/intents/${intentId}/attachments`;
+    type Result = { attachments: IntentAttachment[]; attachmentRevision: number };
+    return options ? api.get<Result>(path, options) : api.get<Result>(path);
+  },
+  gateAttachments: (projectId: string, intentId: string, humanTaskId: string) =>
     api.get<{ attachments: IntentAttachment[]; attachmentRevision: number }>(
-      `/projects/${projectId}/intents/${intentId}/attachments`,
+      `/projects/${projectId}/intents/${intentId}/attachments?humanTaskId=${encodeURIComponent(humanTaskId)}`,
+    ),
+  attachmentDownload: (
+    projectId: string,
+    intentId: string,
+    attachmentId: string,
+    preview = false,
+  ) =>
+    api.get<{ url: string }>(
+      `/projects/${projectId}/intents/${intentId}/attachments?download=${encodeURIComponent(attachmentId)}${preview ? '&preview=true' : ''}`,
     ),
   trackerAttachments: (projectId: string, intentId: string) =>
     api.get<{ attachments?: TrackerAttachmentCandidate[]; reason?: string }>(
@@ -1294,19 +1418,26 @@ export const intentsService = {
     projectId: string,
     intentId: string,
     attachments: Array<{ filename: string; mimeType: string; size: number }>,
+    humanTaskId?: string,
+    questionIndex?: number | null,
   ) =>
     api.post<{ uploads: IntentAttachmentUpload[] }>(
       `/projects/${projectId}/intents/${intentId}/attachments/upload`,
-      { attachments },
+      {
+        attachments,
+        ...(humanTaskId ? { humanTaskId } : {}),
+        ...(questionIndex != null ? { questionIndex } : {}),
+      },
     ),
   deleteAttachment: (
     projectId: string,
     intentId: string,
     attachmentId: string,
     attachmentRevision: number,
+    humanTaskId?: string,
   ) =>
     api.delete(
-      `/projects/${projectId}/intents/${intentId}/attachments/${encodeURIComponent(attachmentId)}?attachmentRevision=${attachmentRevision}`,
+      `/projects/${projectId}/intents/${intentId}/attachments/${encodeURIComponent(attachmentId)}?attachmentRevision=${attachmentRevision}${humanTaskId ? `&humanTaskId=${encodeURIComponent(humanTaskId)}` : ''}`,
     ),
   // In-flight reshape: replace the run's projection with a new composed grid
   // and relaunch at the first not-yet-done stage. Accepted only while the run
@@ -1324,9 +1455,13 @@ export const intentsService = {
       skipStageIds?: string[];
       composedGrid?: Record<string, 'EXECUTE' | 'SKIP'> | null;
     },
-  ) => api.post<Intent>(`/projects/${projectId}/intents/${intentId}/start`, input ?? {}),
+  ) =>
+    listWrite(
+      projectId,
+      api.post<Intent>(`/projects/${projectId}/intents/${intentId}/start`, input ?? {}),
+    ),
   cancel: (projectId: string, intentId: string) =>
-    api.post<Intent>(`/projects/${projectId}/intents/${intentId}/cancel`, {}),
+    listWrite(projectId, api.post<Intent>(`/projects/${projectId}/intents/${intentId}/cancel`, {})),
   exportWorkflow: (projectId: string, intentId: string, harness?: NativeExportHarness) =>
     api.post<NativeWorkflowExport>(
       `/projects/${projectId}/intents/${intentId}/export`,
@@ -1335,7 +1470,7 @@ export const intentsService = {
   // Permanent delete: removes the intent's graph data, process state and
   // realtime docs. Owner/admin only; refused (409) while RUNNING.
   delete: (projectId: string, intentId: string) =>
-    api.delete(`/projects/${projectId}/intents/${intentId}`),
+    listWrite(projectId, api.delete(`/projects/${projectId}/intents/${intentId}`)),
   // Steering rewind: restart the run from `fromStageId` (409 while RUNNING —
   // wait for the stage to park or finish). Guidance is optional: with it this
   // is a corrective rewind (a steering row the restarted stage consumes);

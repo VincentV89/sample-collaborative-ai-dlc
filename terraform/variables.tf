@@ -33,6 +33,12 @@ variable "powertools_log_event" {
   default     = false
 }
 
+variable "api_access_log_identity" {
+  description = "Record the caller's Cognito subject (sub, a pseudonymous personal identifier) and the access-token client_id in the REST API access log. Defaults to true when environment is \"prod\" and false otherwise."
+  type        = bool
+  default     = null
+}
+
 variable "kms_key_arn" {
   description = "Optional existing customer-managed KMS key ARN. Leave empty to use service-owned encryption."
   type        = string
@@ -61,10 +67,43 @@ variable "backup_retention_period" {
   }
 }
 
+variable "neptune_instance_class" {
+  description = "Neptune instance class. A change modifies the only instance in place and restarts it."
+  type        = string
+  default     = "db.t3.medium"
+
+  validation {
+    condition     = can(regex("^db\\.[a-z0-9]+\\.[a-z0-9]+$", var.neptune_instance_class))
+    error_message = "neptune_instance_class must be a Neptune instance class such as db.t4g.medium or db.r7g.large."
+  }
+}
+
+variable "neptune_apply_immediately" {
+  description = "Apply a Neptune instance class change during the apply instead of the next maintenance window. Until the window, every plan shows the pending change again."
+  type        = bool
+  default     = false
+}
+
 variable "skip_final_snapshot" {
   description = "Skip the final Neptune snapshot during deletion. Keep false for recoverable teardown."
   type        = bool
   default     = false
+}
+
+variable "gitlab_instance_secrets" {
+  description = "Self-managed GitLab HTTPS hostnames mapped to existing Secrets Manager OAuth application secret ARNs (client_id and client_secret)."
+  type        = map(string)
+  default     = {}
+
+  validation {
+    condition = alltrue([for host, arn in var.gitlab_instance_secrets :
+      length(split(":", host)[0]) <= 253 && !contains(["gitlab.com", "public"], split(":", host)[0]) &&
+      (length(split(":", host)) == 1 || (can(regex(":[1-9][0-9]{0,4}$", host)) && length(split(":", host)) == 2 && try(tonumber(split(":", host)[1]) <= 65535 && tonumber(split(":", host)[1]) != 443, false))) &&
+      alltrue([for label in split(".", split(":", host)[0]) : can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", label))]) &&
+      can(regex("^arn:[a-z0-9-]+:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[a-zA-Z0-9/_+=.@-]+$", arn))
+    ])
+    error_message = "Use lowercase DNS hostnames and exact Secrets Manager ARNs, one OAuth application per host."
+  }
 }
 
 variable "lambda_vpc_scope" {
@@ -76,6 +115,36 @@ variable "lambda_vpc_scope" {
     condition     = contains(["required", "public-egress", "all"], var.lambda_vpc_scope)
     error_message = "lambda_vpc_scope must be one of: required, public-egress, all."
   }
+}
+
+variable "existing_vpc_id" {
+  description = "ID of an existing VPC to deploy into instead of creating one (null or empty creates one). When set, the platform creates no VPC, subnets, internet or NAT gateways or route tables, and AgentCore uses existing_private_subnet_ids rather than carving its own subnets. The VPC must have an internet gateway attached, which CloudFront VPC origins require (no routes to it are needed); planning fails otherwise. Set together with existing_private_subnet_ids"
+  type        = string
+  default     = null
+}
+
+variable "existing_private_subnet_ids" {
+  description = "Private subnet IDs in existing_vpc_id, in at least two Availability Zones (both checked at plan time). Each needs an explicit route table association with internet egress (for example a NAT gateway); AgentCore uses up to two of them in its supported Availability Zones"
+  type        = list(string)
+  default     = []
+}
+
+variable "enable_vpc_gateway_endpoints" {
+  description = "Create the S3 and DynamoDB gateway VPC endpoints on the private route tables. Set to false when the VPC already has them (for example an existing_vpc_id whose owner provides them)"
+  type        = bool
+  default     = true
+}
+
+variable "vpc_block_public_access_exclusion" {
+  description = "Exclude the private subnets (bidirectional) and the NAT gateway subnets (egress-only) from account-level VPC Block Public Access. Required when the account enables Block Public Access in either mode: CloudFront VPC origins cannot reach the internal Yjs ALB otherwise, and in bidirectional mode the NAT gateways lose internet egress."
+  type        = bool
+  default     = false
+}
+
+variable "enable_vpc_flow_logs" {
+  description = "Publish flow logs for all VPC traffic to a CloudWatch Logs group (7-day retention, 30 in prod). Off by default: log ingestion adds cost proportional to the traffic, and some accounts already collect flow logs centrally. Applies only to a VPC the platform creates: with existing_vpc_id no flow log is created, as the VPC owner may already capture its traffic."
+  type        = bool
+  default     = false
 }
 
 variable "bedrock_model" {
@@ -92,6 +161,39 @@ variable "bedrock_region" {
   validation {
     condition     = var.bedrock_region == "" || can(regex("^[a-z]{2}(-[a-z]+)+-[0-9]$", var.bedrock_region))
     error_message = "bedrock_region must be empty or an AWS region name such as us-east-1."
+  }
+}
+
+variable "bedrock_gateway_url" {
+  description = "HTTPS URL of a Bedrock gateway: a gateway that accepts Bedrock InvokeModel requests and authenticates them with a Bearer key in place of AWS credentials. Empty sends inference to Amazon Bedrock. When set, every Bedrock key saved in Keys mode (platform, space or personal) is a gateway key: Claude Code sends inference to this URL with the key as Authorization: Bearer, and OpenCode and Codex are unavailable with a key because they can only call AWS endpoints. bedrock_region, bedrock_model and model selections must name what the gateway serves. IAM mode is not affected."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.bedrock_gateway_url == "" || can(regex("^https://[^\\s/?#@:]+(:[0-9]{1,5})?(/[^\\s?#]*)?$", var.bedrock_gateway_url))
+    error_message = "bedrock_gateway_url must be empty or an HTTPS URL with a host name, an optional numeric port and an optional path, without credentials, query or fragment."
+  }
+}
+
+variable "bedrock_gateway_disable_content_type_guard" {
+  description = "Set true only when the Bedrock gateway changes the Content-Type of streamed responses. Claude Code then skips its check that a stream is application/vnd.amazon.eventstream (CLAUDE_CODE_DISABLE_BEDROCK_CONTENT_TYPE_GUARD). Prefer a gateway that forwards the header unchanged. Ignored without bedrock_gateway_url."
+  type        = bool
+  default     = false
+}
+
+variable "bedrock_model_aliases" {
+  description = "Bedrock model IDs for the aliases opus, sonnet and haiku, for example { haiku = \"eu.anthropic.claude-haiku-5-5\" }. Overrides the built-in targets that workflow blocks naming an alias resolve to, and pins the same aliases in Claude Code for its subagents and background calls. Set every alias your account or gateway does not serve with its default target. An ID that starts with anthropic. gets the geo prefix of the inference region; any other ID, such as one with a global. prefix, is used as written."
+  type        = map(string)
+  default     = {}
+
+  validation {
+    condition     = alltrue([for alias in keys(var.bedrock_model_aliases) : contains(["opus", "sonnet", "haiku"], alias)])
+    error_message = "bedrock_model_aliases keys must be opus, sonnet or haiku."
+  }
+
+  validation {
+    condition     = alltrue([for model in values(var.bedrock_model_aliases) : can(regex("^[^\\s]+$", model))])
+    error_message = "bedrock_model_aliases values must be non-empty model IDs without whitespace."
   }
 }
 
@@ -142,9 +244,9 @@ variable "aidlc_custom_source_gitlab_token_secret_arn" {
   }
 }
 variable "aidlc_release_pinning" {
-  description = "Pin new intents to the immutable AI-DLC release published for the resolved ref (issue #482). \"on\" or \"off\"; existing intents are unaffected either way."
+  description = "Enable AI-DLC version selection for new intents. Standard deployment prepares the supported catalogs; an explicit \"off\" opts out. Until Stable is selected, the configured baseline remains in use. Existing intents are unaffected."
   type        = string
-  default     = "off"
+  default     = "on"
 
   validation {
     condition     = contains(["on", "off"], var.aidlc_release_pinning)
@@ -152,6 +254,15 @@ variable "aidlc_release_pinning" {
   }
 }
 
+variable "lane_sync_policy" {
+  description = "Initial platform default for when the engine brings the intent branch's latest head into a unit lane: \"none\" (only at merge-back or reconciliation) or \"before-stage\" (merged into the unit branch before each fresh stage of the lane; a conflict leaves the lane as it was). Applied when the setting is first created; afterwards it is managed in Admin settings, and each space may override it."
+  type        = string
+  default     = "none"
+  validation {
+    condition     = contains(["none", "before-stage"], var.lane_sync_policy)
+    error_message = "lane_sync_policy must be \"none\" or \"before-stage\"."
+  }
+}
 variable "pr_title_tracker_key" {
   description = "Prefix the title of each intent's pull request with the Jira issue key of the tracker issue the intent was started from, for example \"[ABC-12] Fix invoice rounding\". Intents started without a Jira issue keep their title."
   type        = bool
@@ -163,6 +274,18 @@ variable "docker_build_args" {
   type        = map(string)
   default     = {}
   sensitive   = true
+}
+
+variable "os_packages_epoch" {
+  description = "Set to a new value to rebuild the AgentCore and Yjs images built during apply with the distribution's current OS packages, which a local build cache would otherwise keep from the first build. Empty (the default) rebuilds them only when their sources change. The installer's update --refresh-os-packages writes the current UTC ISO week, for example 2026-W48."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9._:-]{0,64}$", var.os_packages_epoch))
+    error_message = "os_packages_epoch must be at most 64 letters, digits, dots, underscores, colons or hyphens."
+  }
 }
 
 variable "agentcore_image_tag" {
@@ -240,6 +363,28 @@ variable "sso_providers" {
 
 }
 
+# Lifetimes of the tokens Cognito issues to the web app after every sign-in,
+# local or federated. Lower them when an identity policy caps session length.
+variable "auth_access_token_validity_minutes" {
+  description = "Lifetime of Cognito access tokens, in whole minutes from 5 to 1440."
+  type        = number
+  default     = 60
+  nullable    = false
+}
+
+variable "auth_id_token_validity_minutes" {
+  description = "Lifetime of the Cognito ID tokens the web app sends to the REST API and realtime servers, in whole minutes from 5 to 1440."
+  type        = number
+  default     = 60
+  nullable    = false
+}
+
+variable "auth_refresh_token_validity_hours" {
+  description = "Lifetime of Cognito refresh tokens, in whole hours from 1 to 87600: how long after a sign-in Cognito permits refreshes. It is not a hard session cap: the last ID token stays valid until it expires, so a session, including one of a user removed at the identity provider, can last up to this value plus auth_id_token_validity_minutes (see docs/getting-started/enterprise-sso.md). Null keeps 24 hours when enterprise SSO is enabled and 168 hours (7 days) in local mode."
+  type        = number
+  default     = null
+}
+
 # ---------------------------------------------------------------------------
 # Custom domain (optional)
 #
@@ -274,6 +419,12 @@ variable "app_domain_aliases" {
     condition     = alltrue([for a in var.app_domain_aliases : can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", a))])
     error_message = "Every app_domain_aliases entry must be a bare lowercase hostname without scheme, port or path."
   }
+}
+
+variable "cors_allow_localhost" {
+  description = "Include http://localhost:5173 in the CORS allowlist of the API function responses and the artifacts bucket so the frontend dev server (npm run dev) can call a deployed stack. Defaults to true to keep existing deployments unchanged; false is recommended in production, where nothing needs local frontend development."
+  type        = bool
+  default     = true
 }
 
 variable "acm_certificate_arn" {
@@ -346,6 +497,12 @@ variable "auth_certificate_arn" {
     condition     = var.auth_certificate_arn == "" || can(regex("^arn:aws[a-z-]*:acm:us-east-1:[0-9]{12}:certificate/", var.auth_certificate_arn))
     error_message = "auth_certificate_arn must be an ACM certificate ARN in us-east-1 — Cognito custom domains only accept certificates from that region."
   }
+}
+
+variable "enable_native_workspace_storage" {
+  description = "Create the encrypted EFS file system for native intent workspaces and mount it on the core AgentCore runtime at /mnt/aidlc. Every session of that runtime sees the mount, and a mount that fails makes every invocation of the runtime fail. Setting it back to false deletes the file system with every workspace on it, and new sessions of that runtime fail while that apply runs"
+  type        = bool
+  default     = false
 }
 
 variable "enable_instances_compute" {
@@ -443,4 +600,64 @@ variable "aws_test_role_arns" {
     condition     = alltrue([for arn in var.aws_test_role_arns : can(regex("^arn:aws(-us-gov|-cn)?:iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@/-]+$", arn))])
     error_message = "List exact IAM role ARNs without wildcard characters."
   }
+}
+
+variable "enable_engine_data" {
+  description = "Route the AgentCore engine's data access through grant-verifying services: process state, knowledge graph, methodology catalog, custom-rule and attachment blobs, and intent broadcasts through the engine-data Lambda; Git credentials and custom MCP secrets through the credential broker; provider review operations through the source-control runtime alias. The intents Lambda also signs execution grants. Requires enable_mcp_gateway."
+  type        = bool
+  default     = false
+}
+
+variable "enforce_runtime_grants" {
+  description = "Retire the pre-engine-data runtime request shapes at the credential broker: Git credential and agent credential requests then always require the Gateway grant (and invocation accounting). While false, requests that carry the new authority fields are still fully verified, and legacy-shape requests from runtimes started before enable_engine_data are served the legacy way and logged as LEGACY_RUNTIME_REQUEST. Also removes the AgentCore runtime role's direct Neptune, DynamoDB, S3, SSM, websocket and DynamoDB KMS access, its direct-client environment and its grant on the unqualified source-control function (managed environments share the role); turning it off restores them. Turn on only after that count has drained to zero and every core and managed runtime image carries the engine-data client. Requires enable_engine_data."
+  type        = bool
+  default     = false
+}
+
+variable "runtime_mcp_credentials" {
+  description = "Custom MCP credential profile. \"allow\" (default) keeps today's behaviour: space and platform custom MCP servers run from the agent runtime with their secrets resolved into it. \"gateway_only\" keeps every custom MCP credential and every direct custom MCP connection out of the runtime microVM: direct servers and their secrets are refused when saved, at launch, at dispatch, by the credential broker and by the runtime, and customer MCP servers are served only as mcp_gateway_custom_targets. Requires enable_mcp_gateway, enable_engine_data and enforce_runtime_grants. Git tokens and model credentials still reach the runtime."
+  type        = string
+  default     = "allow"
+
+  validation {
+    condition     = contains(["allow", "gateway_only"], var.runtime_mcp_credentials)
+    error_message = "runtime_mcp_credentials must be \"allow\" or \"gateway_only\"."
+  }
+}
+
+variable "mcp_gateway_custom_targets" {
+  description = "Customer MCP servers (for example Confluence) served behind the AgentCore Gateway as remote MCP targets, keyed by an immutable target name. The Gateway injects each target's credential from an AgentCore Identity credential provider created out of band; the interceptor allows a call only from a stage session whose signed grant matches the target's allow rule (spaces, optional stages, optional tools). Requires enable_mcp_gateway. Field reference and validation: modules/compute/agentcore/variables.tf; how-to: docs/using-the-platform/customer-mcp-servers.md."
+  type = map(object({
+    endpoint    = string
+    description = optional(string)
+    auth = object({
+      type                    = string
+      credential_provider_arn = string
+      secret_arn              = string
+      scopes                  = optional(list(string), [])
+      custom_parameters       = optional(map(string))
+      credential_location     = optional(string)
+      parameter_name          = optional(string)
+      prefix                  = optional(string)
+    })
+    private_endpoint = optional(object({
+      managed_vpc_resource = optional(object({
+        vpc_identifier           = string
+        subnet_ids               = list(string)
+        endpoint_ip_address_type = string
+        security_group_ids       = optional(list(string))
+        routing_domain           = optional(string)
+      }))
+      self_managed_lattice_resource = optional(object({
+        resource_configuration_identifier = string
+      }))
+    }))
+    allow = object({
+      project_ids = list(string)
+      stage_ids   = optional(list(string))
+      tools       = optional(list(string))
+    })
+  }))
+  default  = {}
+  nullable = false
 }

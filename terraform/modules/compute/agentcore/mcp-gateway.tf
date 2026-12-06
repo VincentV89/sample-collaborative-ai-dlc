@@ -22,20 +22,27 @@ locals {
   # Both Lambdas bundle their own directory plus lambda/shared/** (the MCP core
   # and the Gateway authorization live in lambda/shared/mcp); the module only
   # hashes source_path.
-  mcp_shared_sources_hash = sha256(join("", [
+  # Also fold in the root lockfile: the bundles embed the resolved dependencies.
+  mcp_shared_sources_hash = sha256(join("", concat([
     for f in sort(fileset("${path.module}/../../../../lambda/shared", "**/*.{js,mjs,cjs,json}")) :
     filesha256("${path.module}/../../../../lambda/shared/${f}")
-  ]))
-  gateway_grant_signer_role_arns = [
+  ], [filesha256("${path.module}/../../../../package-lock.json")])))
+  gateway_grant_signer_role_arns = concat([
     "arn:${local.partition}:iam::${data.aws_caller_identity.current.account_id}:role${var.iam_role_path}${var.project_name}-v2-orchestrator-${var.environment}",
     "arn:${local.partition}:iam::${data.aws_caller_identity.current.account_id}:role${var.iam_role_path}${var.project_name}-discussions-${var.environment}",
-  ]
+    # The intents Lambda dispatches derive and compose runs, which carry
+    # execution grants only engine-data consumes.
+    ], var.enable_engine_data ? [
+    "arn:${local.partition}:iam::${data.aws_caller_identity.current.account_id}:role${var.iam_role_path}${var.project_name}-intents-${var.environment}",
+  ] : [])
   mcp_gateway_tools_json = file("${local.mcp_tools_dir}/gateway-tools.json")
   # The only request headers the aidlc target receives: the context the
   # interceptor injects (lambda/shared/mcp/gateway-context.js). The grant and
   # session the runtime sends are consumed by the interceptor and never reach
   # the target.
   mcp_gateway_context_headers = ["x-aidlc-context", "x-aidlc-context-policy"]
+  # Neptune may sit in any of the VPC's CIDRs.
+  security_cidr_blocks = length(var.vpc_cidr_blocks) > 0 ? var.vpc_cidr_blocks : [var.vpc_cidr]
 }
 
 resource "terraform_data" "mcp_gateway_requires_vpc" {
@@ -109,7 +116,7 @@ resource "aws_security_group" "mcp_tools" {
     from_port   = 8182
     to_port     = 8182
     protocol    = "tcp"
-    cidr_blocks = [var.vpc_cidr]
+    cidr_blocks = local.security_cidr_blocks
   }
 
   egress {
@@ -222,10 +229,12 @@ module "mcp_tools_lambda" {
   create_role = false
   lambda_role = aws_iam_role.mcp_tools[0].arn
 
-  vpc_subnet_ids         = aws_subnet.agentcore[*].id
+  vpc_subnet_ids         = local.runtime_subnet_ids
   vpc_security_group_ids = [aws_security_group.mcp_tools[0].id]
 
   environment_variables = {
+    POWERTOOLS_SDK_UA_APP_ID_DISABLED = "true"
+
     AWS_SDK_UA_APP_ID       = var.aws_sdk_ua_app_id
     POWERTOOLS_SERVICE_NAME = var.powertools_service_name
     POWERTOOLS_LOG_LEVEL    = var.powertools_log_level
@@ -248,7 +257,8 @@ module "mcp_tools_lambda" {
 # ---------------------------------------------------------------------------
 # Gateway REQUEST/RESPONSE interceptor: the single authorization point in
 # front of the aidlc target. Read-only: grant public key, the execution and
-# stage rows, and intent ownership in Neptune.
+# stage rows, intent ownership in Neptune and (grant-retirement.tf) the grant
+# retirement records.
 # ---------------------------------------------------------------------------
 
 resource "aws_security_group" "mcp_interceptor" {
@@ -267,7 +277,7 @@ resource "aws_security_group" "mcp_interceptor" {
     from_port   = 8182
     to_port     = 8182
     protocol    = "tcp"
-    cidr_blocks = [var.vpc_cidr]
+    cidr_blocks = local.security_cidr_blocks
   }
 
   egress {
@@ -365,17 +375,24 @@ module "mcp_interceptor_lambda" {
   create_role = false
   lambda_role = aws_iam_role.mcp_interceptor[0].arn
 
-  vpc_subnet_ids         = aws_subnet.agentcore[*].id
+  vpc_subnet_ids         = local.runtime_subnet_ids
   vpc_security_group_ids = [aws_security_group.mcp_interceptor[0].id]
 
-  environment_variables = {
+  environment_variables = merge({
+    POWERTOOLS_SDK_UA_APP_ID_DISABLED = "true"
+
     AWS_SDK_UA_APP_ID       = var.aws_sdk_ua_app_id
     POWERTOOLS_SERVICE_NAME = var.powertools_service_name
     POWERTOOLS_LOG_LEVEL    = var.powertools_log_level
     V2_PROCESS_TABLE        = aws_dynamodb_table.v2_executions.name
     NEPTUNE_ENDPOINT        = var.neptune_endpoint
     GATEWAY_GRANT_KEY_IDS   = aws_kms_key.gateway_grant[0].arn
-  }
+
+    GATEWAY_GRANT_RETIREMENT_TABLE = aws_dynamodb_table.gateway_grant_retirements[0].name
+    # Customer target allow rules (mcp-gateway-targets.tf); absent without any.
+    }, length(local.mcp_gateway_custom_targets) > 0 ? {
+    MCP_GATEWAY_CUSTOM_TARGETS = local.mcp_gateway_custom_targets_registry
+  } : {})
 
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 

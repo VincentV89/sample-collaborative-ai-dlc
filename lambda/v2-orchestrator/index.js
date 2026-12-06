@@ -21,6 +21,12 @@
 // REPLAY DISCIPLINE: every side effect (agent invokes, provider operations,
 // and all store writes) MUST be inside ctx.step(...) or it re-executes on replay.
 
+import {
+  currentAnswerAttachments,
+  executionAttachments,
+} from '../shared/intent-attachment-keys.js';
+import { buildApprovalGuidance } from '../shared/approval-guidance.js';
+import { randomUUID } from 'node:crypto';
 import { withDurableExecution } from '@aws/durable-execution-sdk-js';
 import { Logger } from '@aws-lambda-powertools/logger';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
@@ -41,6 +47,17 @@ import { issueAgentCredentialGrant } from '../shared/agent-credential-grants.js'
 import { gatewayScopeForCommand } from '../shared/gateway-grant.js';
 import { gatewayGrantIssuerFromEnv } from '../shared/gateway-grant-issuer.js';
 import {
+  gatewayGrantIssuanceGuardFromEnv,
+  gatewayGrantRetirerFromEnv,
+} from '../shared/gateway-grant-retirement.js';
+import {
+  GATEWAY_GRANT_RETIREMENT_FAILURE,
+  GATEWAY_GRANT_RETIREMENT_RETRY,
+  GatewayGrantRetirementExhaustedError,
+  retireGrantDurably,
+  retirePendingGrantsDurably,
+} from './grant-retirement.js';
+import {
   prepareAgentInvocation,
   executionCredentialBinding,
 } from '../shared/agent-credential-service.js';
@@ -50,6 +67,7 @@ import { createProcessStore } from '../shared/v2-process-store.js';
 import { eventTypeOf } from '../shared/v2-process-keys.js';
 import { loadExecutionPlan } from '../shared/v2-workflow-plan.js';
 import { intentMethodologyOptions, planProjectionOptions } from '../shared/intent-methodology.js';
+import { isNativeExecution } from '../shared/native-execution.js';
 import {
   planSegments,
   stageInstanceId as planStageInstanceId,
@@ -101,6 +119,7 @@ import {
 import { runQuorumEdit } from './quorum-edit.js';
 import { openIntentPrs } from '../shared/intent-pr.js';
 import { publishFinalDelivery } from '../shared/final-delivery.js';
+import { cleanupSummary, deleteUnusedIntentBranches } from '../shared/intent-branch-cleanup.js';
 import { createIntentMethodologyLoader } from '../shared/intent-methodology.js';
 import {
   bindGateCallback,
@@ -110,6 +129,12 @@ import {
 } from './gate-callback.js';
 import { OVERRIDE_REASON_MAX } from '../shared/gate-answer.js';
 import { intentSessionIdFor } from '../shared/runtime-session-ids.js';
+import {
+  RUNTIME_MCP_GATEWAY_ONLY,
+  RUNTIME_MCP_GATEWAY_ONLY_MESSAGE,
+  gatewayOnlyMcp,
+  hasDirectMcpServers,
+} from '../shared/runtime-mcp-policy.js';
 
 // The capability-registry handler ids (aidlc-capabilities.js RUNTIME_HANDLERS)
 // this module implements. Checked against the registry by a test, so a
@@ -127,6 +152,10 @@ const lambda = new LambdaClient({});
 const agentcore = new BedrockAgentCoreClient({});
 const defaultStore = createProcessStore({ ddb });
 const gatewayGrantIssuer = gatewayGrantIssuerFromEnv();
+const gatewayGrantRetirer = gatewayGrantRetirerFromEnv({ ddb });
+const gatewayGrantIssuanceGuard = gatewayGrantIssuanceGuardFromEnv({ ddb });
+
+export { GATEWAY_GRANT_RETIREMENT_FAILURE, GATEWAY_GRANT_RETIREMENT_RETRY };
 
 const logger = new Logger({ persistentKeys: { component: 'v2-orchestrator' } });
 
@@ -305,9 +334,15 @@ const defaultDeps = () => ({
       }).loadPlan,
     }),
   loadPlan: (args) => loadExecutionPlan({ ddb, tableName: BLOCKS_TABLE(), ...args }),
+  deleteUnusedBranches: (meta, { until } = {}) =>
+    deleteUnusedIntentBranches({ meta, operation: defaultSourceControlOperation, logger, until }),
   invokeRuntime: defaultInvokeRuntime,
   issueAgentCredentialGrant: (claims) => issueAgentCredentialGrant(ssm, claims),
   issueGatewayGrant: gatewayGrantIssuer,
+  // Execution grants are signed only when they have a reader: engine data.
+  engineData: process.env.ENGINE_DATA_ENABLED === 'true',
+  retireGatewayGrant: gatewayGrantRetirer,
+  awaitGrantIssuance: gatewayGrantIssuanceGuard,
   stopSession: stopRuntimeSession,
   broadcast: broadcastToIntentChannel,
   // Completes this execution's own callback for a gate answered before its
@@ -448,6 +483,72 @@ const publishTrackerDelivery = (store, meta, pullRequests) =>
     branch: meta.branch ?? null,
   });
 
+// Delete an ended run's branches from repositories it never changed, and note
+// it on the timeline. Best-effort: it never changes the run's outcome, and it
+// does nothing once a relaunch owns the execution, whose init-ws may already
+// have checked that the intent branch exists.
+// Long enough for several repositories' provider calls; a run whose cleanup
+// stopped is free to relaunch once it expires.
+const BRANCH_CLEANUP_LEASE_MS = 10 * 60_000;
+const cleanUpEndedRun = async ({
+  store,
+  broadcast,
+  deleteUnusedBranches,
+  ids: { executionId, intentId, projectId },
+  runId,
+  statuses,
+}) => {
+  let claimed = null;
+  try {
+    // The lease fences relaunches, rewinds, cancels and repairs (store
+    // updateExecution) until it is released, so no new run can re-create a
+    // branch while this one deletes it.
+    claimed = await store.claimBranchCleanup({
+      executionId,
+      projectId,
+      runId,
+      statuses,
+      leaseMs: BRANCH_CLEANUP_LEASE_MS,
+    });
+    if (!claimed) return { skipped: true };
+    const results = await deleteUnusedBranches(
+      { ...claimed, executionId },
+      { until: Date.parse(claimed.branchCleanupLeaseUntil) },
+    );
+    const summary = cleanupSummary(results);
+    if (summary) {
+      try {
+        await store.appendEvent?.({
+          executionId,
+          type: 'v2.branches.cleaned',
+          actor: 'orchestrator',
+          summary,
+        });
+        await broadcast?.(intentId, {
+          intentId,
+          projectId,
+          ...livePayloadFor('v2.branches.cleaned', summary),
+        });
+      } catch {
+        /* the timeline note is best-effort */
+      }
+    }
+    return { repositories: results.length };
+  } catch (error) {
+    logger.error('unused intent branch cleanup failed', error);
+    return { failed: true };
+  } finally {
+    if (claimed)
+      await store
+        .releaseBranchCleanup({
+          executionId,
+          runId,
+          leaseUntil: claimed.branchCleanupLeaseUntil,
+        })
+        .catch((error) => logger.error('unused intent branch cleanup release failed', error));
+  }
+};
+
 const handler = async (event, ctx, deps = defaultDeps()) => {
   const {
     store,
@@ -461,6 +562,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
     unitPrProvider,
     applicationUrl,
     prTitleTrackerKey = false,
+    deleteUnusedBranches = null,
   } = deps;
   const { intentId, executionId } = event;
   logger.resetKeys();
@@ -473,6 +575,24 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
   // stage loop below (an edit is refused while a run is active anyway).
   if (event.action === 'quorum-edit') {
     return runQuorumEdit(event, ctx, deps);
+  }
+  // A run the intents API ended (cancel, durable-expiry repair) is cleaned up
+  // here, after the API has answered: provider calls per repository could
+  // outlast the request.
+  if (event.action === 'cleanup-branches') {
+    if (typeof deps.deleteUnusedBranches !== 'function')
+      return { ok: false, reason: 'unavailable' };
+    const result = await ctx.step('branches-clean', () =>
+      cleanUpEndedRun({
+        store,
+        broadcast,
+        deleteUnusedBranches: deps.deleteUnusedBranches,
+        ids: { executionId, intentId, projectId: event.projectId },
+        runId: event.runId ?? null,
+        statuses: ['CANCELLED', 'FAILED'],
+      }),
+    );
+    return { ok: true, ...result };
   }
   if (event.action === 'retry-delivery') {
     const retryMeta = await ctx.step('delivery-load', () =>
@@ -540,6 +660,10 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
     // marker and retain their operation sequence; repair creates a new history.
     // laneWaitPolicyVersion 1: lanes read their integration turn in durable
     // steps (section.js waitForIntegrationTurn).
+    // unusedBranchCleanup: the run ends with a branch-cleanup step; older
+    // histories have none and replay without it.
+    // laneFailurePolicy 'ask': a failed lane stage asks at once whether to retry
+    // it; older histories have none and keep halting (section.js runLaneBody).
     return loaded
       ? {
           ...loaded,
@@ -547,27 +671,54 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
           laneWaitPolicyVersion: 1,
           autonomousLoopBackVersion: 1,
           deliveryPolicyVersion: 1,
+          ...(typeof deleteUnusedBranches === 'function' ? { unusedBranchCleanup: true } : {}),
+          laneFailurePolicy: 'ask',
         }
       : null;
   });
   if (!meta) return { ok: false, reason: 'execution_not_found' };
+  // A native intent is not run by this stage engine, and the intents API
+  // refuses to start one. Fail closed if one arrives anyway: before the run is
+  // claimed, the workspace is initialized or a stage plan is loaded, and
+  // without writing to the execution.
+  if (isNativeExecution(meta)) {
+    logger.error('refusing to run a native execution on the stage engine', {
+      status: meta.status,
+    });
+    return { ok: false, reason: 'native_engine_unsupported' };
+  }
   const runtimeTarget = resolveRuntimeTarget(meta, RUNTIME_ARN());
   const stopIntentSession = (sessionId) => stopSession(sessionId, runtimeTarget);
 
   const { projectId, workflowId, workflowVersion, scope } = meta;
   const credentialBinding = executionCredentialBinding(meta);
-  const invokeIntentRuntime = async (rawPayload, runtimeSessionId, { policy = null } = {}) => {
+  // `gatewayGrantId` pins the grant's jti (runStage memoizes it per stage
+  // attempt) so a re-driven dispatch re-signs the SAME jti the stage callback
+  // later retires. `withGatewayGrant: false` sends a call that uses no
+  // execution data (the init-ws-start probe) without a grant, so it leaves no
+  // grant to retire.
+  const invokeIntentRuntime = async (
+    rawPayload,
+    runtimeSessionId,
+    { policy = null, gatewayGrantId = null, withGatewayGrant = true } = {},
+  ) => {
     const gatewayScope =
-      typeof deps.issueGatewayGrant === 'function'
+      withGatewayGrant && typeof deps.issueGatewayGrant === 'function'
         ? gatewayScopeForCommand(rawPayload, {
             projectId,
             intentId: meta.intentId,
             executionId,
             policy,
+            engineData: deps.engineData === true,
           })
         : null;
     const payload = gatewayScope
-      ? { ...rawPayload, gatewayGrant: await deps.issueGatewayGrant(gatewayScope) }
+      ? {
+          ...rawPayload,
+          gatewayGrant: gatewayGrantId
+            ? await deps.issueGatewayGrant(gatewayScope, { randomId: () => gatewayGrantId })
+            : await deps.issueGatewayGrant(gatewayScope),
+        }
       : rawPayload;
     const authMode = commandDefinition(payload.command)?.agentAuth;
     if (!authMode || !credentialBinding || typeof deps.issueAgentCredentialGrant !== 'function') {
@@ -652,6 +803,67 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
   // Guarded by the ownership token: a retired run (cancel/rewind relaunched the
   // intent under a new runId) fails the CAS and exits quietly instead of
   // clobbering the new run's META.
+  // A run retires each grant it issues, by jti, when that grant's use ends
+  // (runtimeStep below, and runStage for stage grants); its terminal outcome
+  // writes no execution-level retirement. That keeps grants issued after the
+  // run ended by someone else (a discussion, an artifact-edit derive) valid,
+  // and leaves nothing for a /start after FAILED to race.
+  const grantRetirement =
+    typeof deps.issueGatewayGrant === 'function' && typeof deps.retireGatewayGrant === 'function'
+      ? { retireGatewayGrant: deps.retireGatewayGrant, store, executionId }
+      : null;
+
+  // One synchronous engine command whose payload carries a Gateway grant: the
+  // jti is memoized in its own step (a re-driven invoke re-signs the same jti),
+  // the command runs in `stepName`, and once it returns — or throws — the jti
+  // is retired, fail-closed with the durable retry strategy. `body(invoke)` is
+  // the step body; `invoke` is invokeIntentRuntime pinned to that jti. An
+  // exhausted retirement leaves the jti on META and throws, which fails the run.
+  const runtimeStep = async (ctxArg, stepName, body, stepOptions) => {
+    if (!grantRetirement)
+      return ctxArg.step(stepName, () => body(invokeIntentRuntime), stepOptions);
+    const gatewayGrantId = await ctxArg.step(`grant-id-sync-${stepName}`, async () => randomUUID());
+    const invoke = (payload, session, options = {}) =>
+      invokeIntentRuntime(payload, session, { ...options, gatewayGrantId });
+    let result;
+    let failure = null;
+    try {
+      result = await ctxArg.step(stepName, () => body(invoke), stepOptions);
+    } catch (error) {
+      failure = error;
+    }
+    const retired = await retireGrantDurably(ctxArg, grantRetirement, {
+      stepKey: `sync-${stepName}`,
+      grant: { grantId: gatewayGrantId, executionId, outcome: failure ? 'error' : 'returned' },
+    });
+    // An unretired grant takes priority over the command's own error, which
+    // best-effort callers would otherwise swallow.
+    if (!retired) {
+      throw new GatewayGrantRetirementExhaustedError(
+        gatewayGrantId,
+        failure ? { cause: failure } : {},
+      );
+    }
+    if (failure) throw failure;
+    return result;
+  };
+
+  // End-of-run cleanup (lambda/shared/intent-branch-cleanup.js). Only
+  // histories that pinned `unusedBranchCleanup` in load-meta take this step.
+  const cleanUpUnusedBranches = async (stepName) => {
+    if (!meta.unusedBranchCleanup || typeof deleteUnusedBranches !== 'function') return;
+    await ctx.step(stepName, () =>
+      cleanUpEndedRun({
+        store,
+        broadcast,
+        deleteUnusedBranches,
+        ids: { executionId, intentId, projectId },
+        runId,
+        statuses: ['SUCCEEDED', 'FAILED'],
+      }),
+    );
+  };
+
   const fail = async (reason, detail, structuredFailure = null) => {
     const message = detail ? `${reason}: ${detail}` : reason;
     const failure = {
@@ -684,6 +896,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
       return { ok: false, reason: 'retired', supersededBy: 'relaunch' };
     }
     await emitEvent(ctx, `fail-event-${reason}`, 'v2.execution.failed', message);
+    await cleanUpUnusedBranches(`branch-cleanup-${reason}`);
     return { ok: false, reason, detail };
   };
 
@@ -714,6 +927,35 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
     });
     runId = claim.runId;
     orchestratorExpiresAt = claim.orchestratorExpiresAt;
+    // A cancel/rewind/recompose/repair may have just retired this execution's
+    // grants up to the current second. The claim above
+    // replaced the run id, so no older writer can move that retirement later;
+    // wait until this clock — the one that stamps `iat` — is past it, so this
+    // run's first grant is not born retired. A failed read only risks such a
+    // grant being refused (consumers fail closed), so the run proceeds.
+    if (
+      typeof deps.issueGatewayGrant === 'function' &&
+      typeof deps.awaitGrantIssuance === 'function'
+    ) {
+      await ctx.step('await-grant-retirement', async () => {
+        try {
+          const { retiredAt, waitedMs, bounded } = await deps.awaitGrantIssuance(executionId);
+          if (bounded) {
+            logger.warn('gateway execution retirement is ahead of this clock', {
+              retiredAt,
+              waitedMs,
+            });
+          }
+          return { waitedMs };
+        } catch (error) {
+          logger.warn('gateway execution retirement could not be read', {
+            code: 'GATEWAY_GRANT_RETIREMENT_UNAVAILABLE',
+            error: error?.name ?? 'Error',
+          });
+          return { waitedMs: 0 };
+        }
+      });
+    }
     // init-ws — clone repos, create the Neptune Intent anchor, seed RUNNING state.
     // Idempotent in the runtime (ConditionalCheckFailed → already initialized), so
     // a replay of this step is safe.
@@ -723,9 +965,9 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
         : null;
     const sessionId = sessionIdFor(intentId);
     const publishCheckpoint = async (stepName, sourceStageInstanceId = null) => {
-      const result = await ctx.step(stepName, async () => {
+      const result = await runtimeStep(ctx, stepName, async (invoke) => {
         try {
-          return await invokeIntentRuntime(
+          return await invoke(
             {
               command: 'create-workflow-checkpoint',
               projectId,
@@ -763,6 +1005,8 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
     );
     const initResult = await initWorkspace(ctx, invokeIntentRuntime, {
       mode: claim.initWsMode ?? null,
+      runtimeStep,
+      grantRetirement,
       sessionId,
       orchestratorRunId: runId,
       stopIntentSession,
@@ -776,6 +1020,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
         baseBranches: meta.baseBranches,
         gitProvider,
         repoProviders: meta.repoProviders ?? null,
+        sparseCheckout: meta.sparseCheckout ?? null,
         ...(gitAuthor ? { gitAuthor } : {}),
         title: meta.title,
         prompt: meta.prompt,
@@ -801,6 +1046,8 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
         status: 'RUNNING',
         fromStatus: 'CREATED',
         startedAt: meta.startedAt,
+        ifOrchestratorRunId: runId,
+        gateAttachmentsRunId: initResult?.gateAttachments === true ? runId : null,
       }),
     );
     // Flip the live status badge to RUNNING (the stage-level broadcasts come from
@@ -974,6 +1221,11 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
     // Tier-model config (merged project-over-global, snapshotted alongside):
     // maps each agent's tier to a model per CLI + the fallback/quorum rows.
     const tierModels = meta.tierModels ?? null;
+    // Conversation language (#784), pinned on META while the intent was a DRAFT.
+    // Forwarded from this consistent read like the model settings, so every
+    // attempt states it, resume legs included, and a failed runtime read can
+    // never silently drop it.
+    const conversationLanguage = meta.conversationLanguage ?? null;
     // The project's explicitly selected agent CLI; forwarded to run-stage as
     // `requestedCli` so the run uses the chosen CLI (selection depends on which
     // CLI is authed). null = let run-stage pick the first installed CLI.
@@ -989,6 +1241,9 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
       meta.mcpServersByTier ??
       (meta.customMcpServers ? { global: {}, project: meta.customMcpServers } : null);
     const customRules = meta.customRules ?? null;
+    // Lane sync policy (shared/lane-sync-policy.js), snapshotted onto META at
+    // create; run-stage applies it to unit lanes. null = none.
+    const laneSyncPolicy = meta.laneSyncPolicy ?? null;
     const attachments = Array.isArray(meta.attachments) ? meta.attachments : [];
     // Derive-time graph enrichment mode ('off'|'llm'), snapshotted onto META at
     // create from the Admin SSM setting; forwarded in the derive-artifacts
@@ -1007,6 +1262,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
       baseBranches: meta.baseBranches,
       gitProvider,
       repoProviders: meta.repoProviders ?? null,
+      sparseCheckout: meta.sparseCheckout ?? null,
       ...(gitAuthor ? { gitAuthor } : {}),
     };
 
@@ -1020,6 +1276,8 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
     //   cloneInputs  — branch inputs (a lane's unit branch, or the intent's)
     //   suffix       — durable-identity suffix for halt-and-ask / validation rounds
     //   initialResumeFrom — answered gate id to inject into the first attempt
+    //   retry        — the failure and guidance a lane retry hands the first
+    //                  attempt (section.js askLaneRetry; run-stage `retry`)
     // Every durable identity (callback names, step names) carries the unit
     // dimension + suffix so lanes and rounds never collide. Outcomes (the
     // caller owns terminal META writes + lane bookkeeping):
@@ -1035,6 +1293,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
         cloneInputs: stageCloneInputs = cloneInputs,
         suffix = '',
         initialResumeFrom = null,
+        retry = null,
         reviewFeedback = null,
         validationRound = 0,
         validationGateId = null,
@@ -1051,6 +1310,11 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
             planStageInstanceId(namespace, stage.stageId, unitSlug, sectionIndex)),
         store,
         suffix,
+        retireGatewayGrant:
+          typeof deps.issueGatewayGrant === 'function' &&
+          typeof deps.retireGatewayGrant === 'function'
+            ? deps.retireGatewayGrant
+            : null,
         ids: { projectId, intentId, executionId, orchestratorRunId: runId },
         workflowId,
         workflowVersion,
@@ -1069,10 +1333,12 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
         }),
         cliModels,
         tierModels,
+        conversationLanguage,
         requestedCli,
         mcpServersByTier,
         awsTestInfrastructure: meta.awsTestInfrastructure,
         customRules,
+        laneSyncPolicy,
         attachments,
         sessionId: stageSessionId,
         cloneInputs: stageCloneInputs,
@@ -1087,6 +1353,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
       let result = await runStage(ctxArg, invokeIntentRuntime, {
         ...stageOpts,
         resumeFrom: initialResumeFrom,
+        ...(retry ? { retry } : {}),
       });
 
       // Park loop (D3): the stage may open more than one gate across resumes. Each
@@ -1333,6 +1600,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
       ctx,
       store,
       invokeRuntime: invokeIntentRuntime,
+      runtimeStep,
       stopSession: stopIntentSession,
       broadcast,
       releaseCallback,
@@ -1344,6 +1612,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
       runId: null, // stamped below once minted
       completionPolicyVersion: meta.completionPolicyVersion ?? 0,
       laneWaitPolicyVersion: meta.laneWaitPolicyVersion ?? 0,
+      laneFailurePolicy: meta.laneFailurePolicy === 'ask' ? 'ask' : 'halt',
       intentBranch: meta.branch,
       cloneBase: {
         repos: meta.repos ?? [],
@@ -1351,6 +1620,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
         baseBranches: meta.baseBranches,
         gitProvider,
         repoProviders: meta.repoProviders ?? null,
+        sparseCheckout: meta.sparseCheckout ?? null,
         ...(gitAuthor ? { gitAuthor } : {}),
       },
       intentSessionId: sessionId,
@@ -1463,25 +1733,28 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
           }
 
           if (outputArtifactTypes.length > 0) {
-            const derived = await ctx.step(`derive-artifacts-${stage.stageId}${suffix}`, () =>
-              invokeIntentRuntime(
-                {
-                  command: 'derive-artifacts',
-                  projectId,
-                  intentId,
-                  executionId,
-                  stageInstanceId: stage.stageInstanceId ?? null,
-                  sectionIndexes: segments
-                    .filter((candidate) => candidate.kind === 'section')
-                    .map((candidate) => candidate.index),
-                  artifactTypes: outputArtifactTypes,
-                  enrichment: deriveEnrichment,
-                  ...(requestedCli ? { requestedCli } : {}),
-                  ...(cliModels ? { cliModels } : {}),
-                  ...(tierModels ? { tierModels } : {}),
-                },
-                sessionId,
-              ),
+            const derived = await runtimeStep(
+              ctx,
+              `derive-artifacts-${stage.stageId}${suffix}`,
+              (invoke) =>
+                invoke(
+                  {
+                    command: 'derive-artifacts',
+                    projectId,
+                    intentId,
+                    executionId,
+                    stageInstanceId: stage.stageInstanceId ?? null,
+                    sectionIndexes: segments
+                      .filter((candidate) => candidate.kind === 'section')
+                      .map((candidate) => candidate.index),
+                    artifactTypes: outputArtifactTypes,
+                    enrichment: deriveEnrichment,
+                    ...(requestedCli ? { requestedCli } : {}),
+                    ...(cliModels ? { cliModels } : {}),
+                    ...(tierModels ? { tierModels } : {}),
+                  },
+                  sessionId,
+                ),
             );
             if (!derived || derived.ok === false) {
               await emitEvent(
@@ -1504,20 +1777,23 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
           // the plan validator already rejects for its own section.)
           let unitPlanForGate = null;
           if (producesUnitDag) {
-            const promotion = await ctx.step(`promote-units-${stage.stageId}${suffix}`, () =>
-              invokeIntentRuntime(
-                {
-                  command: 'promote-units',
-                  projectId,
-                  intentId,
-                  executionId,
-                  stageInstanceId: stage.stageInstanceId ?? null,
-                  sectionIndexes: segments
-                    .filter((candidate) => candidate.kind === 'section')
-                    .map((candidate) => candidate.index),
-                },
-                sessionId,
-              ),
+            const promotion = await runtimeStep(
+              ctx,
+              `promote-units-${stage.stageId}${suffix}`,
+              (invoke) =>
+                invoke(
+                  {
+                    command: 'promote-units',
+                    projectId,
+                    intentId,
+                    executionId,
+                    stageInstanceId: stage.stageInstanceId ?? null,
+                    sectionIndexes: segments
+                      .filter((candidate) => candidate.kind === 'section')
+                      .map((candidate) => candidate.index),
+                  },
+                  sessionId,
+                ),
             );
             if (!promotion || promotion.ok === false) {
               const out = await fail(
@@ -2449,11 +2725,12 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
             // stage is already approved and the human's decision stands.
             const offeredLearning = learningsRitual ? gateLearnings(validation.gate?.answer) : '';
             if (offeredLearning) {
-              await ctx.step(
+              await runtimeStep(
+                ctx,
                 `record-learning-${stage.stageInstanceId ?? stage.stageId}-${round}`,
-                async () => {
+                async (invoke) => {
                   try {
-                    return await invokeIntentRuntime(
+                    return await invoke(
                       {
                         command: 'record-learning',
                         projectId,
@@ -2699,6 +2976,19 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
       }
     }
 
+    // A grant whose retirement exhausted its retries in a lane that was later
+    // retried or skipped is still on META: retire it before the run reports
+    // success, or fail the run (the jti stays recorded for the next relaunch).
+    if (grantRetirement) {
+      const pendingRetired = await retirePendingGrantsDurably(ctx, grantRetirement);
+      if (!pendingRetired) {
+        return await fail(
+          GATEWAY_GRANT_RETIREMENT_FAILURE,
+          'gateway grants of the run could not be retired',
+        );
+      }
+    }
+
     // Terminal success — CAS on the ownership token: a retired run (relaunched
     // under a new runId while this one was still unwinding) exits quietly. The
     // verdict is the step result so a durable replay sees it too.
@@ -2733,6 +3023,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
           'v2.execution.failed',
           completion.message,
         );
+        await cleanUpUnusedBranches('branch-cleanup-completion');
         return {
           ok: false,
           reason:
@@ -2881,9 +3172,9 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
           trackerDeferredSummary(openedPrs.length, prResults.length),
         );
       }
-      const recordResult = await ctx.step('record-pr', async () => {
+      const recordResult = await runtimeStep(ctx, 'record-pr', async (invoke) => {
         try {
-          return await invokeIntentRuntime(
+          return await invoke(
             { command: 'record-pr', projectId, intentId, executionId, prs: openedPrs },
             sessionId,
           );
@@ -2904,6 +3195,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
         );
       }
     }
+    await cleanUpUnusedBranches('branch-cleanup-succeeded');
     return { ok: true, intentId, stages: runStages.length };
   } catch (err) {
     // Any unexpected throw (runtime transport error, store write failure) — record
@@ -2911,6 +3203,9 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
     // at the durable-function boundary (module INIT crashes used to fail with
     // zero user-visible feedback).
     logger.error('orchestrator failed', err);
+    if (err instanceof GatewayGrantRetirementExhaustedError) {
+      return await fail(GATEWAY_GRANT_RETIREMENT_FAILURE, err.message);
+    }
     return await fail('orchestrator_error', err?.message ?? String(err));
   }
 };
@@ -2972,17 +3267,30 @@ const isUnknownCommandError = (err) =>
 const initWorkspace = async (
   ctx,
   invokeRuntime,
-  { mode, sessionId, orchestratorRunId, initPayload, stopIntentSession },
+  {
+    mode,
+    runtimeStep,
+    grantRetirement,
+    sessionId,
+    orchestratorRunId,
+    initPayload,
+    stopIntentSession,
+  },
 ) => {
   const runSynchronously = () =>
-    ctx.step('init-ws', () => invokeRuntime({ command: 'init-ws', ...initPayload }, sessionId));
+    runtimeStep(ctx, 'init-ws', (invoke) =>
+      invoke({ command: 'init-ws', ...initPayload }, sessionId),
+    );
   if (mode !== INIT_WS_MODE_CALLBACK) return runSynchronously();
 
+  // The probe is refused before the runtime reads any execution data, so it
+  // carries no grant.
   const support = await ctx.step('init-ws-probe', async () => {
     try {
       const res = await invokeRuntime(
         { command: 'init-ws-start', executionId: initPayload.executionId },
         sessionId,
+        { withGatewayGrant: false },
       );
       return { callback: !isUnknownCommandResponse(res) };
     } catch (err) {
@@ -2998,20 +3306,49 @@ const initWorkspace = async (
     timeout: INIT_WS_CALLBACK_TIMEOUT,
     heartbeatTimeout: INIT_WS_CALLBACK_HEARTBEAT_TIMEOUT,
   });
-  const dispatch = await ctx.step('init-ws-dispatch', () =>
-    invokeRuntime(
-      { command: 'init-ws-start', ...initPayload, orchestratorRunId, callbackId },
-      sessionId,
-    ),
-  );
+  // The background job uses the dispatch's grant until it completes the
+  // callback, so the jti is memoized for the dispatch (a re-driven dispatch
+  // re-signs the same jti) and retired once the callback is in, as runStage
+  // does for a stage attempt.
+  const gatewayGrantId = grantRetirement
+    ? await ctx.step('grant-id-async-init-ws', async () => randomUUID())
+    : null;
+  const retireGrant = (outcome) =>
+    gatewayGrantId
+      ? retireGrantDurably(ctx, grantRetirement, {
+          stepKey: 'async-init-ws',
+          grant: { grantId: gatewayGrantId, executionId: grantRetirement.executionId, outcome },
+        })
+      : true;
+  const settle = async (result) => {
+    if (!(await retireGrant(result.ok === false ? 'error' : 'returned'))) {
+      throw new GatewayGrantRetirementExhaustedError(gatewayGrantId);
+    }
+    return result;
+  };
+  let dispatch;
+  try {
+    dispatch = await ctx.step('init-ws-dispatch', () =>
+      invokeRuntime(
+        { command: 'init-ws-start', ...initPayload, orchestratorRunId, callbackId },
+        sessionId,
+        { gatewayGrantId },
+      ),
+    );
+  } catch (error) {
+    if (!(await retireGrant('error'))) {
+      throw new GatewayGrantRetirementExhaustedError(gatewayGrantId, { cause: error });
+    }
+    throw error;
+  }
   // The accept only says "job started"; a refusal (a concurrent init job,
   // heartbeat channel unavailable) fails initialization here.
   if (!dispatch || dispatch.ok === false || dispatch.error) {
-    return {
+    return settle({
       ok: false,
       reason: dispatch?.reason ?? 'init_ws_dispatch_failed',
       detail: dispatch?.detail ?? dispatch?.error ?? null,
-    };
+    });
   }
   try {
     // Callback serdes is pass-through: the container's body arrives as the raw
@@ -3019,23 +3356,23 @@ const initWorkspace = async (
     const raw = await initDone;
     const result = typeof raw === 'string' ? JSON.parse(raw) : raw;
     if (!result || typeof result !== 'object') {
-      return { ok: false, reason: 'init_ws_bad_callback_result' };
+      return settle({ ok: false, reason: 'init_ws_bad_callback_result' });
     }
-    return result;
+    return settle(result);
   } catch (err) {
     if (err instanceof SyntaxError) {
-      return { ok: false, reason: 'init_ws_bad_callback_result', detail: err.message };
+      return settle({ ok: false, reason: 'init_ws_bad_callback_result', detail: err.message });
     }
     // Callback timeout / heartbeat expiry (dead container) / explicit failure.
     // The container job has no deadline of its own, so a clone that outlived
     // the callback would keep the session busy and its activeJobs reservation
     // would refuse a retry. Stop the session before the run is marked FAILED.
     await ctx.step('init-ws-stop', () => stopIntentSession(sessionId));
-    return {
+    return settle({
       ok: false,
       reason: 'init_ws_callback_failed',
       detail: err?.message ?? String(err),
-    };
+    });
   }
 };
 
@@ -3069,14 +3406,17 @@ const runStage = async (
     policyScope = null,
     cliModels,
     tierModels = null,
+    conversationLanguage = null,
     requestedCli,
     mcpServersByTier,
     awsTestInfrastructure,
     customRules,
+    laneSyncPolicy = null,
     attachments,
     sessionId,
     cloneInputs,
     resumeFrom,
+    retry = null,
     reviewFeedback = null,
     validationRound = 0,
     validationGateId = null,
@@ -3085,6 +3425,9 @@ const runStage = async (
     // callback result arrives to report the id.
     stageInstanceId,
     store,
+    // Records the attempt's grant jti as retired once its callback arrives.
+    // Null when the deployment issues no grant or has no retirement table.
+    retireGatewayGrant = null,
   },
 ) => {
   // The attempt key names every durable identity for this stage attempt. It
@@ -3102,6 +3445,36 @@ const runStage = async (
     heartbeatTimeout: STAGE_CALLBACK_HEARTBEAT_TIMEOUT,
   });
 
+  // The grant's jti, memoized per attempt: a re-driven dispatch step re-signs
+  // the same jti, so the one retirement below covers every token this attempt
+  // handed the runtime. A resume leg is a new attempt and gets a new jti.
+  const gatewayGrantId = retireGatewayGrant
+    ? await ctx.step(`grant-id-${attemptKey}`, async () => randomUUID())
+    : null;
+
+  // End-of-stage retirement: once the callback (or its timeout/failure) is in,
+  // the runtime has no more legitimate use for the grant. Fail-closed: the
+  // step throws on a write failure and is retried; the attempt does not
+  // settle until the jti is retired. Returns false once retries are exhausted
+  // (the jti is then recorded on META by retireGrantDurably).
+  const retireGrant = async (result) => {
+    if (!gatewayGrantId) return true;
+    return retireGrantDurably(
+      ctx,
+      { retireGatewayGrant, store, executionId: ids.executionId },
+      {
+        stepKey: attemptKey,
+        grant: {
+          grantId: gatewayGrantId,
+          executionId: ids.executionId,
+          stageId: stage.stageId,
+          stageCallbackId,
+          outcome: typeof result?.state === 'string' ? result.state : null,
+        },
+      },
+    );
+  };
+
   const reconcileFailure = async (result) => {
     if (result?.state !== 'FAILED' || !stageInstanceId) return result;
     await ctx.step(`reconcile-stage-${attemptKey}`, () =>
@@ -3115,72 +3488,142 @@ const runStage = async (
     return result;
   };
 
-  const dispatch = await ctx.step(`run-${attemptKey}`, async () =>
-    invokeRuntime(
-      {
-        command: 'run-stage-start',
-        ...(stage.stageId === 'aws-infrastructure-test' && awsTestInfrastructure
-          ? { awsTestInfrastructure }
-          : {}),
-        // Launch-latency anchor (cold start metric): stamped at dispatch,
-        // INSIDE the step so a memoized replay never re-stamps it. The
-        // container computes agentLaunchMs = accept − dispatchedAt, covering
-        // the InvokeAgentRuntime hop + any microVM cold start.
-        dispatchedAt: nowIso(),
-        ...ids,
-        stageId: stage.stageId,
-        // Unit lane (WP4): run-stage derives the per-unit instance id, stamps
-        // the slug on every row/event/broadcast, and scopes the prompt.
-        unitSlug,
-        sectionIndex,
-        workflowId,
-        workflowVersion,
-        ...(aidlcRepoRef ? { aidlcRepoRef } : {}),
-        ...(methodologyPins ? { methodologyPins } : {}),
-        ...(methodologyRelease ? { methodologyRelease } : {}),
-        scope,
-        ...(skipStageIds?.length ? { skipStageIds } : {}),
-        ...(composedGrid ? { composedGrid } : {}),
-        ...(policyScope ? { policyScope } : {}),
-        ...(intentSettings ? { intentSettings } : {}),
-        ...(cliModels ? { cliModels } : {}),
-        ...(tierModels ? { tierModels } : {}),
-        ...(requestedCli ? { requestedCli } : {}),
-        ...(mcpServersByTier ? { mcpServersByTier } : {}),
-        ...(customRules ? { customRules } : {}),
-        ...(attachments ? { attachments } : {}),
-        // Repository and branch references for source self-heal. AgentCore
-        // resolves a short-lived credential directly from the broker.
-        ...cloneInputs,
-        resumeFrom: resumeFrom ?? null,
-        // The validation revision the checkpoint receipts are scoped to. Sent
-        // only for a stage with a resolved release policy and only after a
-        // "Request changes", so every other payload is unchanged.
-        ...(stage.policy && validationRound ? { validationRound } : {}),
-        // The gate the revision's feedback lives on, sent under the same
-        // condition. A later leg of the revision resumes from whatever gate
-        // parked it, so the gate it resumes is not the one that asked for
-        // changes; naming the validation gate is what keeps the personas on the
-        // real feedback.
-        ...(stage.policy && validationRound && validationGateId ? { validationGateId } : {}),
-        reviewFeedback: reviewFeedback
-          ? {
-              batchId: reviewFeedback.batchId ?? null,
-              prompt: reviewFeedback.prompt,
-              targets: reviewFeedback.targets ?? [],
-            }
-          : null,
-        stageCallbackId,
-      },
-      sessionId,
-      { policy: stage.policy ?? null },
-    ),
-  );
+  // Every outcome of the attempt — verdict, refusal, bad body, callback
+  // timeout or failure — ends the grant's legitimate use.
+  // An unretired grant fails the attempt whatever its verdict. The worker may
+  // already have written its own verdict (SUCCEEDED, WAITING_FOR_HUMAN) to the
+  // attempt row, which failRunningStageAttempt would leave alone, so the row is
+  // failed by the retirement-specific reconciliation, fenced by this attempt's
+  // callback id and run.
+  const settle = async (result) => {
+    if (!(await retireGrant(result))) {
+      if (stageInstanceId) {
+        await ctx.step(`reconcile-stage-grant-${attemptKey}`, () =>
+          store.failStageAttemptForGrantRetirement({
+            executionId: ids.executionId,
+            stageInstanceId,
+            stageCallbackId,
+            orchestratorRunId: ids.orchestratorRunId ?? null,
+            runtimeError: GATEWAY_GRANT_RETIREMENT_FAILURE,
+          }),
+        );
+      }
+      return {
+        ok: false,
+        state: 'FAILED',
+        reason: GATEWAY_GRANT_RETIREMENT_FAILURE,
+        detail: `stage verdict ${typeof result?.state === 'string' ? result.state : 'unknown'}`,
+      };
+    }
+    return reconcileFailure(result);
+  };
+
+  // A dispatch that throws (transport error after the runtime may have
+  // accepted the job) still handed the grant out: retire it before the error
+  // reaches the run's failure path.
+  let dispatch;
+  try {
+    dispatch = await ctx.step(`run-${attemptKey}`, async () => {
+      // gateway_only: a pinned (or legacy inline) config with direct MCP
+      // servers never reaches the runtime. Decided inside the existing
+      // dispatch step, so step names and order are unchanged for replay; the
+      // refusal settles like any other dispatch refusal below.
+      if (gatewayOnlyMcp() && hasDirectMcpServers(mcpServersByTier)) {
+        return {
+          ok: false,
+          reason: RUNTIME_MCP_GATEWAY_ONLY,
+          detail: RUNTIME_MCP_GATEWAY_ONLY_MESSAGE,
+        };
+      }
+      // Answers can add inputs after the initial execution snapshot. Capture
+      // them inside this existing durable dispatch step, including on resume,
+      // so replay reuses the same invocation and no operation names change.
+      const attachmentMeta = await store.getExecution(ids.executionId, { consistentRead: true });
+      const answerRecords = await store.getApprovalGuidanceRecords(ids.executionId);
+      const currentAttachments = attachmentMeta
+        ? executionAttachments({
+            attachments: attachmentMeta.attachments,
+            answerAttachments: currentAnswerAttachments(attachmentMeta, answerRecords),
+          })
+        : attachments;
+      // The approval may have just committed; an eventually consistent read
+      // could omit its guidance from this durably captured invocation.
+      const approvalGuidance = buildApprovalGuidance(answerRecords, { stageInstanceId, unitSlug });
+      return invokeRuntime(
+        {
+          command: 'run-stage-start',
+          ...(stage.stageId === 'aws-infrastructure-test' && awsTestInfrastructure
+            ? { awsTestInfrastructure }
+            : {}),
+          // Launch-latency anchor (cold start metric): stamped at dispatch,
+          // INSIDE the step so a memoized replay never re-stamps it. The
+          // container computes agentLaunchMs = accept − dispatchedAt, covering
+          // the InvokeAgentRuntime hop + any microVM cold start.
+          dispatchedAt: nowIso(),
+          ...ids,
+          stageId: stage.stageId,
+          // Unit lane (WP4): run-stage derives the per-unit instance id, stamps
+          // the slug on every row/event/broadcast, and scopes the prompt.
+          unitSlug,
+          sectionIndex,
+          workflowId,
+          workflowVersion,
+          ...(aidlcRepoRef ? { aidlcRepoRef } : {}),
+          ...(methodologyPins ? { methodologyPins } : {}),
+          ...(methodologyRelease ? { methodologyRelease } : {}),
+          scope,
+          ...(skipStageIds?.length ? { skipStageIds } : {}),
+          ...(composedGrid ? { composedGrid } : {}),
+          ...(policyScope ? { policyScope } : {}),
+          ...(intentSettings ? { intentSettings } : {}),
+          ...(cliModels ? { cliModels } : {}),
+          ...(tierModels ? { tierModels } : {}),
+          ...(conversationLanguage ? { conversationLanguage } : {}),
+          ...(requestedCli ? { requestedCli } : {}),
+          ...(mcpServersByTier ? { mcpServersByTier } : {}),
+          ...(customRules ? { customRules } : {}),
+          ...(laneSyncPolicy && laneSyncPolicy !== 'none' ? { laneSyncPolicy } : {}),
+          ...(currentAttachments ? { attachments: currentAttachments } : {}),
+          ...(approvalGuidance.length ? { approvalGuidance } : {}),
+          // Repository and branch references for source self-heal. AgentCore
+          // resolves a short-lived credential directly from the broker.
+          ...cloneInputs,
+          resumeFrom: resumeFrom ?? null,
+          // The validation revision the checkpoint receipts are scoped to. Sent
+          // only for a stage with a resolved release policy and only after a
+          // "Request changes", so every other payload is unchanged.
+          ...(stage.policy && validationRound ? { validationRound } : {}),
+          // The gate the revision's feedback lives on, sent under the same
+          // condition. A later leg of the revision resumes from whatever gate
+          // parked it, so the gate it resumes is not the one that asked for
+          // changes; naming the validation gate is what keeps the personas on the
+          // real feedback.
+          ...(stage.policy && validationRound && validationGateId ? { validationGateId } : {}),
+          ...(retry ? { retry } : {}),
+          reviewFeedback: reviewFeedback
+            ? {
+                batchId: reviewFeedback.batchId ?? null,
+                prompt: reviewFeedback.prompt,
+                targets: reviewFeedback.targets ?? [],
+              }
+            : null,
+          stageCallbackId,
+        },
+        sessionId,
+        { policy: stage.policy ?? null, gatewayGrantId },
+      );
+    });
+  } catch (error) {
+    if (!(await retireGrant({ state: 'FAILED' }))) {
+      throw new GatewayGrantRetirementExhaustedError(gatewayGrantId, { cause: error });
+    }
+    throw error;
+  }
   // The accept response only says "job started" — a refusal (unknown command on
   // an old container, duplicate job, missing fields) fails the stage HERE; the
   // verdict for an accepted job always travels through the callback.
   if (!dispatch || dispatch.ok === false || dispatch.error) {
-    return reconcileFailure({
+    return settle({
       ok: false,
       state: 'FAILED',
       reason: dispatch?.reason ?? 'stage_dispatch_failed',
@@ -3196,16 +3639,16 @@ const runStage = async (
     const raw = await stageDone;
     const result = typeof raw === 'string' ? JSON.parse(raw) : raw;
     if (!result || typeof result !== 'object') {
-      return reconcileFailure({
+      return settle({
         ok: false,
         state: 'FAILED',
         reason: 'stage_bad_callback_result',
       });
     }
-    return reconcileFailure(result);
+    return settle(result);
   } catch (err) {
     if (err instanceof SyntaxError) {
-      return reconcileFailure({
+      return settle({
         ok: false,
         state: 'FAILED',
         reason: 'stage_bad_callback_result',
@@ -3213,7 +3656,7 @@ const runStage = async (
       });
     }
     // Callback timeout / heartbeat expiry (dead container) / explicit failure.
-    return reconcileFailure({
+    return settle({
       ok: false,
       state: 'FAILED',
       reason: 'stage_callback_failed',

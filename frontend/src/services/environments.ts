@@ -156,6 +156,8 @@ export interface EnvironmentRevision {
     severityCounts?: Record<string, number>;
     findings?: EnvironmentScanFinding[];
     findingsTruncated?: boolean;
+    // The scan stopped at the platform's read bound: the counts are partial.
+    incomplete?: boolean;
     evaluatedAt?: string;
     imageDigest?: string;
   } | null;
@@ -299,6 +301,9 @@ export interface ProjectEnvironmentAssignment {
   environmentId: string;
   environment: ManagedEnvironment | null;
   revision: EnvironmentRevision | null;
+  // Set when the assigned environment can no longer be resolved (for example
+  // it was retired after assignment); environment and revision are null then.
+  unavailable?: { code: string; message: string };
   updatedAt?: string;
 }
 
@@ -415,8 +420,13 @@ export const toolsService = {
     api.post<ToolMutationResult>(`${toolVersionPath(toolId, versionId)}/build`, {}),
   retry: (toolId: string, versionId: string) =>
     api.post<ToolMutationResult>(`${toolVersionPath(toolId, versionId)}/retry`, {}),
-  acceptFindings: (toolId: string, versionId: string) =>
-    api.post<ToolMutationResult>(`${toolVersionPath(toolId, versionId)}/acknowledge`, {}),
+  // The image and scan the administrator reviewed: the platform refuses the
+  // decision when either changed after the dialog opened.
+  acceptFindings: (
+    toolId: string,
+    versionId: string,
+    reviewed: { imageDigest: string | null; scanEvaluatedAt: string | null },
+  ) => api.post<ToolMutationResult>(`${toolVersionPath(toolId, versionId)}/acknowledge`, reviewed),
   publish: (toolId: string, versionId: string) =>
     api.post<ToolMutationResult>(`${toolVersionPath(toolId, versionId)}/publish`, {}),
   recommend: (toolId: string, versionId: string) =>

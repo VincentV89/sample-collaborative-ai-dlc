@@ -25,6 +25,7 @@
 import { spawn } from 'node:child_process';
 import { captureChild } from './cli/spawn.js';
 import { currentSandbox } from './sandbox/launcher.js';
+import { launchFailed, scopedCommand } from './sandbox/workspace-scope.js';
 import {
   sensitiveEnvironmentValues,
   redactCredentialText,
@@ -33,6 +34,7 @@ import {
 import { Logger } from '@aws-lambda-powertools/logger';
 import { writeFile, mkdir, readdir } from 'node:fs/promises';
 import path from 'node:path';
+import { isReleaseDependencyError } from '../shared/release-script-closure.js';
 import {
   SENSOR_RESULT,
   SENSOR_APPLICABILITY,
@@ -360,7 +362,8 @@ const runChild = ({ file, args, timeoutMs, cwd, env, spawnFn = spawn }) => {
     let stderr = '';
     let timedOut = false;
     let settled = false;
-    const child = spawnFn(file, args, { cwd, env: sensorChildEnv(env), shell: false });
+    const [launched, launchedArgs] = scopedCommand(file, args);
+    const child = spawnFn(launched, launchedArgs, { cwd, env: sensorChildEnv(env), shell: false });
 
     const finish = (exitCode) => {
       if (settled) return;
@@ -388,7 +391,9 @@ const runChild = ({ file, args, timeoutMs, cwd, env, spawnFn = spawn }) => {
       stderr += `\n[spawn error] ${err.message}`;
       finish(null);
     });
-    child.on('close', (code) => finish(code));
+    // A sensor that was not started is blocked, not failed: the wrapper of the
+    // workspace scope reports that as an exit code of its own.
+    child.on('close', (code) => finish(launchFailed(launched, code, stderr) ? null : code));
   });
 };
 
@@ -639,17 +644,9 @@ const STAGE_BUDGET_EXHAUSTED = 'the stage budget was exhausted before this file 
 // A pinned sensor whose script could not be verified or read has not produced a
 // verdict at all, so its severity does not apply — the check is missing, which is
 // the drift the release pin exists to prevent. run-stage applies the same test to
-// the persona and knowledge bodies its ensemble sessions read.
-//
-// `runtime_file_missing` is listed explicitly because it does not carry the
-// `release_` prefix: the resolver raises it when a release manifest lists an
-// object that is absent from storage. An incompletely published closure is a
-// release integrity failure exactly like a digest mismatch, so it must hold the
-// stage rather than degrade to a best-effort advisory note.
-export const isReleaseDependencyError = (error) =>
-  ['ReleaseResolverError', 'AidlcReleaseError'].includes(error?.name) &&
-  (String(error.code ?? '').startsWith('release_') ||
-    ['runtime_file_missing', 'unpinned_user_block', 'user_block_missing'].includes(error.code));
+// the persona and knowledge bodies its ensemble sessions read. The predicate is
+// shared with the closure reader engine-data runs.
+export { isReleaseDependencyError };
 
 // Create the sensor runner. `graph` is the graph-writer (for reading produced
 // artifact content); `loadBlockScript` fetches a sensor's `.ts` from S3;

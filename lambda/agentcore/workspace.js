@@ -3,14 +3,16 @@
 // so this checkout survives across stage invocations).
 //
 // Safety: argv-based spawn (shell:false). Credentials are supplied through a
-// temporary GIT_ASKPASS environment, never argv or the remote URL. Multi-repo lays out under
-// <workspaceDir>/<owner>/<repo>; single-repo clones into <workspaceDir> directly.
+// temporary credential-helper environment, never argv or the remote URL.
+// Multi-repo lays out under <workspaceDir>/<owner>/<repo>; single-repo clones
+// into <workspaceDir> directly.
 
 import { Logger } from '@aws-lambda-powertools/logger';
-import { mkdir, stat, readdir, rm, symlink, lstat, readFile } from 'node:fs/promises';
+import { mkdir, stat, readdir, rm, symlink, lstat, readFile, readlink } from 'node:fs/promises';
 import path from 'node:path';
 import { buildCloneUrl } from '../shared/git-providers.js';
 import { withGitCredential as defaultWithGitCredential } from './git-auth.js';
+import { validateSparseDirectories, validateSparseCheckout } from '../shared/sparse-checkout.js';
 import { runGitCommand, withGitHooksDisabled } from './git-runner.js';
 import { isValidRepoPath } from '../shared/repo-validation.js';
 import { repoTargetDirs } from './repo-paths.js';
@@ -71,6 +73,36 @@ export const SHALLOW_CLONE_ARGS = Object.freeze(['clone', '--depth', '1', '--no-
 const STORAGE_EXHAUSTED = /no space left on device|disk quota exceeded/i;
 export const isStorageExhausted = (result) => STORAGE_EXHAUSTED.test(result?.stderr ?? '');
 
+// The sparse (cone) part of a checkout, for a validated selection. An empty
+// selection is a full checkout: no extra arguments, and both steps succeed
+// without running Git.
+const sparseSetup = ({ directories, runner, targetDir }) => {
+  if (!directories.length) {
+    return {
+      cloneArgs: [],
+      startPoint: [],
+      select: async () => true,
+      populateHead: async () => true,
+    };
+  }
+  const git = (args) => runner('git', args, { cwd: targetDir });
+  return {
+    // Do not materialize a full working tree even temporarily: the selection
+    // is set before the first checkout, on every clone attempt.
+    cloneArgs: ['--no-checkout'],
+    // Start point for `checkout -b <branch>`, which then populates the tree.
+    startPoint: ['HEAD'],
+    select: async () =>
+      (await git(['sparse-checkout', 'set', '--cone', '--', ...directories])).code === 0,
+    // Without a requested branch nothing else checks out the --no-checkout
+    // clone, so populate HEAD (an empty repository has none to populate).
+    populateHead: async () => {
+      const head = await git(['rev-parse', '--verify', 'HEAD']);
+      return head.code !== 0 || (await git(['checkout', 'HEAD'])).code === 0;
+    },
+  };
+};
+
 // Clone one repo and check out (creating if needed) the working branch off the
 // base branch. `runner`/`ensureDir`
 // injectable for tests. The origin remote is left TOKEN-FREE in both outcomes.
@@ -82,6 +114,8 @@ export const isStorageExhausted = (result) => STORAGE_EXHAUSTED.test(result?.std
 // An existing checkout is REUSED: remote re-scrubbed, branch ensured, no
 // network. The engine pushed after every prior stage, so the tree is the
 // intent branch's durable state — exactly what a rewound run must resume from.
+// A `.git` left by a clone that did not finish is not a checkout: it is
+// removed and cloned again.
 export const checkoutRepo = async ({
   repo,
   branch,
@@ -89,6 +123,7 @@ export const checkoutRepo = async ({
   // the repo's ACTUAL default branch. Never assume 'main': a repo whose
   // default is 'master'/'develop'/… must still get a correct base.
   baseBranch = null,
+  sparseDirectories = null,
   gitProvider,
   projectId,
   executionId,
@@ -103,6 +138,11 @@ export const checkoutRepo = async ({
 }) => {
   if (!isValidRepoPath(repo)) throw new Error('Invalid repository path');
   const runner = withGitHooksDisabled(injectedRunner);
+  const selection = validateSparseDirectories(sparseDirectories);
+  if (selection.error) {
+    return { repo, targetDir, cloned: false, branchOk: false, error: selection.error };
+  }
+  const sparse = sparseSetup({ directories: selection.value, runner, targetDir });
   await ensureDir(targetDir);
   if (!(await trustDirectory({ targetDir, runner }))) {
     return {
@@ -136,7 +176,10 @@ export const checkoutRepo = async ({
     }
   };
   // Ensure the working branch exists and is checked out. Rungs:
-  //   1. `git checkout <branch>`                    — already exists (warm session).
+  //   1. `git checkout <branch> --`                 — already exists, locally or only on
+  //       the remote (warm session). The `--` takes the name as a branch only:
+  //       a tracked path of that name would otherwise be restored, exit 0 and
+  //       leave the checkout on the current branch, skipping every rung below.
   //   2a. `git checkout -b <branch>`                 — no base requested: branch off
   //       the clone's current HEAD (the repo's real default).
   //   2b. `git checkout -b <branch> origin/<base>`   — an explicit base: MUST resolve
@@ -163,11 +206,13 @@ export const checkoutRepo = async ({
   // caller must surface (the run would otherwise commit to the wrong branch).
   const ensureBranch = async () => {
     if (!branch) return true;
-    const checkout = await runner('git', ['checkout', branch], { cwd: targetDir });
+    const checkout = await runner('git', ['checkout', branch, '--'], { cwd: targetDir });
     if (checkout.code === 0) return true;
 
     if (!baseBranch) {
-      const createFromHead = await runner('git', ['checkout', '-b', branch], { cwd: targetDir });
+      const createFromHead = await runner('git', ['checkout', '-b', branch, ...sparse.startPoint], {
+        cwd: targetDir,
+      });
       if (createFromHead.code === 0) return true;
     } else {
       const createFromOrigin = await runner(
@@ -191,9 +236,22 @@ export const checkoutRepo = async ({
   };
 
   if (await hasCheckout(targetDir, statFn)) {
-    await scrubRemote();
-    const branchOk = await ensureBranch();
-    return { repo, targetDir, cloned: true, reused: true, branchOk };
+    if (await hasResolvableHead(targetDir, runner)) {
+      await scrubRemote();
+      if (!(await sparse.select())) {
+        return { repo, targetDir, cloned: true, branchOk: false, error: 'sparse_checkout_failed' };
+      }
+      const branchOk = await ensureBranch();
+      return { repo, targetDir, cloned: true, reused: true, branchOk };
+    }
+    // A clone that did not finish. Reusing it would put the intent branch on
+    // an unborn or invalid HEAD, so remove it and clone again below.
+    logger.warn('incomplete checkout found; removing it and cloning again', {
+      provider: gitProvider,
+      repo,
+    });
+    await removeDir(targetDir).catch(() => {});
+    await ensureDir(targetDir);
   }
 
   // Workspace mounts backed by a block device (the Instances compute type
@@ -216,7 +274,7 @@ export const checkoutRepo = async ({
       async ({ env }) => {
         // A full clone keeps the tags and ancestry that build and version
         // tooling may need. stderr is captured to recognise a full workspace.
-        const full = await runner('git', ['clone', cleanUrl, targetDir], {
+        const full = await runner('git', ['clone', ...sparse.cloneArgs, cleanUrl, targetDir], {
           env,
           captureOutput: true,
         });
@@ -231,7 +289,9 @@ export const checkoutRepo = async ({
         });
         await removeDir(targetDir).catch(() => {});
         await ensureDir(targetDir);
-        return runner('git', [...SHALLOW_CLONE_ARGS, cleanUrl, targetDir], { env });
+        return runner('git', [...SHALLOW_CLONE_ARGS, ...sparse.cloneArgs, cleanUrl, targetDir], {
+          env,
+        });
       },
     );
   } catch (error) {
@@ -243,7 +303,7 @@ export const checkoutRepo = async ({
       provider: gitProvider,
       reason: clone.error || 'clone_failed',
       // The full clone's stderr is captured rather than streamed; keep its
-      // last line (the remote URL is credential-free; askpass supplies the secret).
+      // last line (the remote URL is credential-free; a helper supplies the secret).
       detail: clone.stderr?.trim().split('\n').at(-1),
     });
     // Empty remote repositories clone successfully. Any clone failure is a
@@ -261,6 +321,12 @@ export const checkoutRepo = async ({
   // Defense in depth: origin was cloned from this same clean URL, but re-stamp
   // it before the agent can inspect the checkout.
   await scrubRemote();
+  // The selection is set on the --no-checkout clone before ensureBranch
+  // populates the selected base; without a requested branch, HEAD is populated.
+  if (!(await sparse.select()) || !(branch || (await sparse.populateHead()))) {
+    await removeDir(targetDir).catch(() => {});
+    return { repo, targetDir, cloned: false, branchOk: false, error: 'sparse_checkout_failed' };
+  }
   const branchOk = await ensureBranch();
   return { repo, targetDir, cloned, branchOk };
 };
@@ -280,18 +346,23 @@ export const checkoutRepos = async ({
   baseBranches,
   gitProvider,
   repoProviders = null,
+  sparseCheckout = null,
   projectId,
   executionId,
   workspaceDir,
+  // Every repository below the workspace, also a single one (repo-paths.js).
+  nested,
   runner = runGitCommand,
   withGitCredential,
   ensureDir,
   trustDirectory = trustGitDirectory,
 }) => {
+  const selection = validateSparseCheckout(sparseCheckout, repos);
+  if (selection.error) throw new Error(selection.error);
   const out = [];
   // Validate the entire batch (paths and collisions) before creating
   // directories or cloning anything.
-  const targets = repoTargetDirs({ repos, workspaceDir });
+  const targets = repoTargetDirs({ repos, workspaceDir, nested });
   for (const { repo, url, targetDir } of targets) {
     const provider =
       (typeof repo === 'object' && repo?.provider) ||
@@ -303,6 +374,7 @@ export const checkoutRepos = async ({
         repo: url,
         branch,
         baseBranch: resolveBaseBranch(url, baseBranch, baseBranches),
+        sparseDirectories: selection.value?.[url],
         gitProvider: provider,
         projectId,
         executionId,
@@ -328,6 +400,28 @@ const hasCheckout = async (targetDir, statFn) => {
   }
 };
 
+// A `.git` alone is not a finished checkout. A clone killed during its fetch
+// (a lost container) leaves exactly that: the remote configured, a temporary
+// pack and no ref. Its HEAD is either unborn (older Git) or points at
+// `refs/heads/.invalid` (Git 2.44+), and `rev-parse --verify HEAD` fails.
+//
+// A finished clone of a repository with history has a HEAD that resolves to a
+// commit, so existing warm-session checkouts keep being reused. A finished
+// clone of an EMPTY repository has no commit yet; it is used by the init that
+// cloned it, and a later init re-clones it — there is no work to lose.
+//
+// `code: null` means Git did not start (the runner contract). That is not
+// evidence of an interrupted clone, so leave the checkout alone rather than
+// delete a healthy tree on a transient launch failure.
+const hasResolvableHead = async (targetDir, runner) => {
+  const head = await runner('git', ['rev-parse', '--verify', 'HEAD'], {
+    cwd: targetDir,
+    captureOutput: true,
+  });
+  if (head.code === null) return true;
+  return head.code === 0;
+};
+
 // ── node_modules off-mount redirect (2026-07 ENOSPC incident #2) ─────────────
 // The 1 GiB session mount's REAL constraint is its write/backup pipeline, not
 // used bytes: a single `npm install` (~30-60k files) makes writes fail with
@@ -350,6 +444,28 @@ const hasCheckout = async (targetDir, statFn) => {
 //     repo-local runtime excludes (git-engine.js RUNTIME_EXCLUDES).
 //   - best-effort per directory: one failed link never blocks the stage (the
 //     engine's ENOSPC commit self-heal remains the backstop).
+//
+// pnpm install roots are the exception. pnpm refuses a symlinked node_modules
+// ("ENOTDIR: not a directory, mkdir …/node_modules") and no pnpm setting changes
+// that, so such a root keeps a REAL node_modules directory and the engine
+// redirects one level down instead: node_modules/.pnpm — pnpm's virtual store,
+// where the package files actually land — is an engine-owned symlink to the
+// off-mount directory, leaving only the top-level symlinks and .bin shims
+// (~KBs) on the mount (verified with pnpm 10.34.9, including a second install,
+// --force and a workspace with members). The virtual store stays at pnpm's
+// DEFAULT location on purpose rather than being moved via environment
+// configuration: env is process-wide, so a `pnpm dlx` temp project would treat
+// the shared path as its own virtual store and prune the root's packages
+// (verified). The default is per install root by construction, works for any
+// number of pnpm roots, and .modules.yaml records only the relative ".pnpm",
+// so a fresh microVM (empty /tmp) heals with a plain silent reinstall.
+// An installation whose .modules.yaml no longer matches the engine's store
+// (or that was populated by another tool) is purged up front: pnpm would stop
+// at an interactive confirmation no agent session can answer
+// (ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY, not settable via env), and
+// node_modules is never committed, so it safely reinstalls from the lockfile.
+// Only the install root is exempt: a pnpm workspace member without a marker of
+// its own keeps the whole-directory link, which pnpm accepts there (verified).
 const HEAVY_DIR = 'node_modules';
 const WALK_SKIP = new Set([
   '.git',
@@ -365,25 +481,77 @@ const WALK_SKIP = new Set([
   '.next',
 ]);
 
+const PNPM_MARKER_FILES = new Set(['pnpm-lock.yaml', 'pnpm-workspace.yaml']);
+const REDIRECT_FS_OPS = { mkdir, readdir, rm, symlink, lstat, readlink, readFile };
+
+// A directory pnpm installs into: it has a pnpm lockfile or workspace file, or
+// its package.json pins pnpm as the package manager.
+const isPnpmRoot = async (dir, entries, ops) => {
+  if (entries.some((e) => e.isFile() && PNPM_MARKER_FILES.has(e.name))) return true;
+  try {
+    const { packageManager } = JSON.parse(
+      await ops.readFile(path.join(dir, 'package.json'), 'utf8'),
+    );
+    return typeof packageManager === 'string' && packageManager.startsWith('pnpm@');
+  } catch {
+    return false; // unreadable or malformed package.json: treated as npm/yarn
+  }
+};
+
+const isInside = (parent, child) => {
+  const rel = path.relative(parent, child);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+};
+
+// Whether an existing real node_modules of a pnpm root must be purged so the
+// next install runs through without an interactive prompt. True when pnpm's
+// .modules.yaml records a different content store or a non-default virtual
+// store, when it is unreadable, or when the directory holds foreign content
+// (e.g. an npm install) without a .modules.yaml. A directory the engine just
+// prepared (only the .pnpm link, no install yet) is kept.
+const pnpmModulesNeedPurge = async (modulesDir, entries, pnpmStoreDir, ops) => {
+  if (entries.some((e) => e.name === '.modules.yaml')) {
+    try {
+      const yaml = await ops.readFile(path.join(modulesDir, '.modules.yaml'), 'utf8');
+      const field = (name) => yaml.match(new RegExp(`"?${name}"?\\s*:\\s*"?([^",\\n]+)`))?.[1];
+      const storeDir = field('storeDir');
+      const virtualStoreDir = field('virtualStoreDir');
+      return (
+        virtualStoreDir !== '.pnpm' ||
+        !storeDir ||
+        (storeDir !== pnpmStoreDir && !isInside(pnpmStoreDir, storeDir))
+      );
+    } catch {
+      return true;
+    }
+  }
+  return entries.some((e) => e.name !== '.pnpm');
+};
+
 export const redirectHeavyDirs = async ({
   workspaceDir,
   offMountRoot = '/tmp/aidlc-node-modules',
+  // pnpm's content-addressable store, beside the other package-manager caches
+  // (persona-dispatch.js OFF_MOUNT_CACHE_ENV).
+  pnpmStoreDir = '/tmp/aidlc-cache/pnpm-store',
   maxDepth = 5,
   maxPackages = 50,
-  fsOps = { mkdir, readdir, rm, symlink, lstat },
+  fsOps = {},
   log = (...a) => logger.error(...a), // TODO: remove this (only used in tests)
 }) => {
+  const ops = { ...REDIRECT_FS_OPS, ...fsOps };
   // Find every directory holding a package.json (each is an install root).
   const pkgDirs = [];
   const walk = async (dir, depth) => {
     if (depth > maxDepth || pkgDirs.length >= maxPackages) return;
     let entries;
     try {
-      entries = await fsOps.readdir(dir, { withFileTypes: true });
+      entries = await ops.readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
-    if (entries.some((e) => e.isFile() && e.name === 'package.json')) pkgDirs.push(dir);
+    if (entries.some((e) => e.isFile() && e.name === 'package.json'))
+      pkgDirs.push({ dir, pnpm: await isPnpmRoot(dir, entries, ops) });
     for (const e of entries) {
       if (!e.isDirectory() || WALK_SKIP.has(e.name)) continue;
       await walk(path.join(dir, e.name), depth + 1);
@@ -392,20 +560,88 @@ export const redirectHeavyDirs = async ({
   await walk(workspaceDir, 0);
 
   const links = [];
-  for (const dir of pkgDirs) {
+  let hasPnpmRoot = false;
+  for (const { dir, pnpm } of pkgDirs) {
     const linkPath = path.join(dir, HEAVY_DIR);
     const rel = path.relative(workspaceDir, dir);
-    const target = path.join(
+    const offMountDir = path.join(
       offMountRoot,
       rel === '' ? 'root' : rel.split(path.sep).join('__'),
-      HEAVY_DIR,
     );
+    const target = path.join(offMountDir, HEAVY_DIR);
+    if (pnpm) {
+      hasPnpmRoot = true;
+      const vstoreLink = path.join(linkPath, '.pnpm');
+      const vstoreTarget = path.join(offMountDir, '.pnpm');
+      try {
+        let existing = null;
+        try {
+          existing = await ops.lstat(linkPath);
+        } catch {
+          /* absent */
+        }
+        if (existing?.isSymbolicLink()) {
+          // A user-created link pointing elsewhere is left alone (pnpm refuses
+          // it exactly as it would outside the platform); the engine's own
+          // whole-directory link is removed — the link only, never its target.
+          if (!isInside(offMountRoot, path.resolve(dir, await ops.readlink(linkPath)))) {
+            links.push({ dir, action: 'skipped' });
+            continue;
+          }
+          await ops.rm(linkPath, { force: true });
+          existing = null;
+        }
+        let action = 'linked';
+        if (existing && !existing.isDirectory()) {
+          await ops.rm(linkPath, { force: true });
+          existing = null;
+          action = 'purged';
+        }
+        if (existing) {
+          const entries = await ops.readdir(linkPath, { withFileTypes: true });
+          if (await pnpmModulesNeedPurge(linkPath, entries, pnpmStoreDir, ops)) {
+            await ops.rm(linkPath, { recursive: true, force: true });
+            existing = null;
+            action = 'purged';
+          } else {
+            action = 'kept';
+          }
+        }
+        // Always ensure the target exists — also the fresh-microVM heal.
+        await ops.mkdir(vstoreTarget, { recursive: true });
+        if (!existing) await ops.mkdir(linkPath, { recursive: true });
+        let vstore = null;
+        try {
+          vstore = await ops.lstat(vstoreLink);
+        } catch {
+          /* absent */
+        }
+        if (vstore?.isSymbolicLink()) {
+          if (path.resolve(linkPath, await ops.readlink(vstoreLink)) !== vstoreTarget) {
+            await ops.rm(vstoreLink, { force: true });
+            vstore = null;
+          }
+        } else if (vstore) {
+          // A real .pnpm (an install from before the redirect): replace it with
+          // the link; pnpm reinstalls the missing packages from the lockfile
+          // without a prompt, since the recorded virtualStoreDir stays ".pnpm".
+          await ops.rm(vstoreLink, { recursive: true, force: true });
+          vstore = null;
+        }
+        if (!vstore) await ops.symlink(vstoreTarget, vstoreLink, 'dir');
+        links.push({ dir, target: vstoreTarget, action });
+      } catch (e) {
+        log(`node_modules redirect failed for ${dir}: ${e?.message}`);
+        links.push({ dir, action: 'failed', detail: e?.message });
+      }
+      continue;
+    }
     try {
       // Always ensure the target exists — this is also the dangling-link heal.
-      await fsOps.mkdir(target, { recursive: true });
+      await ops.mkdir(target, { recursive: true });
       let existing = null;
       try {
-        existing = await fsOps.lstat(linkPath);
+        existing = await ops.lstat(linkPath);
       } catch {
         /* absent */
       }
@@ -413,15 +649,22 @@ export const redirectHeavyDirs = async ({
         links.push({ dir, target, action: 'kept' });
         continue;
       }
-      if (existing) await fsOps.rm(linkPath, { recursive: true, force: true });
-      await fsOps.symlink(target, linkPath, 'dir');
+      if (existing) await ops.rm(linkPath, { recursive: true, force: true });
+      await ops.symlink(target, linkPath, 'dir');
       links.push({ dir, target, action: existing ? 'replaced' : 'created' });
     } catch (e) {
       log(`node_modules redirect failed for ${dir}: ${e?.message}`);
       links.push({ dir, target, action: 'failed', detail: e?.message });
     }
   }
-  return { links };
+
+  // pnpm reads the content-addressable store location from the plain
+  // environment; it is content-addressed and safe to share between projects and
+  // `pnpm dlx`. The virtual store is NOT set through the environment — see the
+  // comment above: the engine owns it as the node_modules/.pnpm link instead.
+  const env = {};
+  if (hasPnpmRoot) env.npm_config_store_dir = pnpmStoreDir;
+  return { links, env };
 };
 
 // Self-heal the source checkout. AgentCore managed session storage (/mnt/workspace)
@@ -432,7 +675,8 @@ export const redirectHeavyDirs = async ({
 // an image redeploy does NOT wipe the mount of a LIVE session — the session
 // keeps its microVM (old image + mount) until stopped or idle-reaped; the mount
 // is re-attached by session id across StopRuntimeSession. Called before every
-// run-stage (fresh AND resume): re-clone any repo whose checkout is missing.
+// run-stage (fresh AND resume): re-clone any repo whose checkout is missing
+// or half-written (a `.git` with no commit).
 //
 // `repos: []` (a repo-less project) is a legitimate no-op — nothing to restore.
 // Returns { restored, repos, failed }: `restored` is true iff at least one repo
@@ -447,15 +691,20 @@ export const ensureWorkspaceSource = async ({
   baseBranches,
   gitProvider,
   repoProviders = null,
+  sparseCheckout = null,
   projectId,
   executionId,
   workspaceDir,
-  runner = runGitCommand,
+  runner: injectedRunner = runGitCommand,
   withGitCredential,
   ensureDir,
   statFn = stat,
+  removeDir,
   trustDirectory = trustGitDirectory,
 }) => {
+  const selection = validateSparseCheckout(sparseCheckout, repos);
+  if (selection.error) throw new Error(selection.error);
+  const runner = withGitHooksDisabled(injectedRunner);
   const restoredRepos = [];
   const failed = [];
   const targets = repoTargetDirs({ repos, workspaceDir });
@@ -466,14 +715,22 @@ export const ensureWorkspaceSource = async ({
       gitProvider ||
       'github';
     if (await hasCheckout(targetDir, statFn)) {
-      if (!(await trustDirectory({ targetDir, runner }))) failed.push(url);
-      continue;
+      if (!(await trustDirectory({ targetDir, runner }))) {
+        failed.push(url);
+        continue;
+      }
+      if (await hasResolvableHead(targetDir, runner)) continue;
+      // A clone that did not finish (`.git` but no commit). Fall through to
+      // checkoutRepo, which removes it and clones again.
+      logger.warn('incomplete checkout found; re-cloning it', { repo: url });
     }
-    // Missing: re-clone this one. A failure leaves no reusable `.git` state.
+    // Missing or half-written: re-clone this one. A failure leaves no
+    // reusable `.git` state.
     const res = await checkoutRepo({
       repo: url,
       branch,
       baseBranch: resolveBaseBranch(url, baseBranch, baseBranches),
+      sparseDirectories: selection.value?.[url],
       gitProvider: provider,
       projectId,
       executionId,
@@ -481,6 +738,8 @@ export const ensureWorkspaceSource = async ({
       runner,
       withGitCredential,
       ensureDir,
+      statFn,
+      removeDir,
       trustDirectory,
     });
     restoredRepos.push(url);

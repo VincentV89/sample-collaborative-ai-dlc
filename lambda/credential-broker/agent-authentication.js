@@ -4,6 +4,7 @@ import { SSMClient } from '@aws-sdk/client-ssm';
 import { executionMetaKey } from '../shared/v2-process-keys.js';
 import { assertScopeAvailable } from '../shared/agent-auth-inventory.js';
 import { redeemAgentBinding } from '../shared/agent-auth-redemption.js';
+import { bedrockGatewayUrl } from '../shared/agent-credential-lease.js';
 import { createAgentConnectionRepository } from '../shared/agent-connection-repository.js';
 import {
   credentialChangeAffects,
@@ -11,6 +12,12 @@ import {
   authError,
 } from '../shared/agent-auth-contracts.js';
 import { createAgentProviderContext } from './agent-provider-registry.js';
+import { beginBrokerInvocation } from './invocation-accounting.js';
+import {
+  assertRenewalAuthority,
+  runtimeAuthorityRequired,
+  verifyBrokerGatewayGrant,
+} from './gateway-authority.js';
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const ssm = new SSMClient({});
 export const authorizeAgentCredentialRequest = async (
@@ -21,6 +28,9 @@ export const authorizeAgentCredentialRequest = async (
     secret = null,
     env = process.env,
     now = undefined,
+    verifyGrant = verifyBrokerGatewayGrant,
+    // Undefined selects the broker's retirement check (assertRenewalAuthority's default).
+    isGrantRetired,
     ...providerDependencies
   } = {},
 ) => {
@@ -31,7 +41,7 @@ export const authorizeAgentCredentialRequest = async (
     now,
     ...providerDependencies,
   });
-  const { claims, adapters, verification } = context;
+  const { claims, verification } = context;
   const repository = createAgentConnectionRepository({
     ddb: ddbClient,
     tableName: env.V2_PROCESS_TABLE,
@@ -73,31 +83,69 @@ export const authorizeAgentCredentialRequest = async (
         'Grant does not match the execution binding',
       );
     }
+    if (context.renewing)
+      await assertRenewalAuthority({
+        claims,
+        execution,
+        env,
+        action: event.action,
+        isGrantRetired,
+      });
   }
-  const credentials = await Promise.all(
-    claims.bindings.map(async (binding) => {
-      try {
-        // Verification is a separately signed, short-lived control-plane purpose.
-        // It cannot select an execution connection or mint renewal authority.
-        if (verification) return { binding, ...(await context.verify(binding)) };
-        return await redeemAgentBinding({
-          binding,
-          projectId: claims.projectId,
-          repository,
-          ssm: ssmClient,
-          base: env.AGENT_SETTINGS_SSM_PREFIX || '',
-          adapters,
-        });
-      } catch (error) {
-        if (!context.isolateDiscoveryFailure(binding)) throw error;
-        return { binding, error: context.loggableErrorCode(error) };
-      }
-    }),
-  );
+  // Read before any key: an invalid gateway URL fails the request instead of leasing API keys.
+  const gatewayUrl = bedrockGatewayUrl(env);
+  const invocation =
+    !context.renewing &&
+    runtimeAuthorityRequired(event, env, { action: 'resolve-agent-credentials' })
+      ? await beginBrokerInvocation({
+          event,
+          claims,
+          signTicket: context.signAccountingTicket,
+          ddb: ddbClient,
+          tableName: env.V2_PROCESS_TABLE,
+          now,
+          verifyGrant,
+        })
+      : null;
+  const adapters = context.adaptersWith(invocation?.renewalAuthority ?? null);
+  let credentials;
+  try {
+    credentials = await Promise.all(
+      claims.bindings.map(async (binding) => {
+        try {
+          // Verification is a separately signed, short-lived control-plane purpose.
+          // It cannot select an execution connection or mint renewal authority.
+          if (verification) return { binding, ...(await context.verify(binding)) };
+          return await redeemAgentBinding({
+            binding,
+            projectId: claims.projectId,
+            repository,
+            ssm: ssmClient,
+            base: env.AGENT_SETTINGS_SSM_PREFIX || '',
+            adapters,
+            bedrockGatewayUrl: gatewayUrl,
+          });
+        } catch (error) {
+          if (!context.isolateDiscoveryFailure(binding)) throw error;
+          return { binding, error: context.loggableErrorCode(error) };
+        }
+      }),
+    );
+  } catch (error) {
+    try {
+      await invocation?.finishUnissued();
+    } catch {
+      /* Failed completion remains ACTIVE evidence; preserve the redemption error. */
+    }
+    throw error;
+  }
+  // A lost handoff acknowledgement is uncertain, not a known redemption failure.
+  await invocation?.markIssued();
   return {
     purpose: claims.purpose,
     projectId: claims.projectId,
     executionId: claims.executionId,
     credentials,
+    ...(invocation ? { accounting: invocation.accounting } : {}),
   };
 };

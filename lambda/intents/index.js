@@ -1,5 +1,15 @@
 import { readAwsTestInfrastructure } from '../shared/aws-test-infrastructure-settings.js';
+import {
+  currentAnswerAttachments,
+  executionAttachments,
+  supportsGateAttachments,
+} from '../shared/intent-attachment-keys.js';
+import { readSpaceStageRoleEnforcement } from '../shared/stage-role-enforcement.js';
+import { spacePermissions, VIEWER_DENIED } from '../shared/space-permissions.js';
 import { reconcileYjsDeletion } from '../shared/yjs-revocation.js';
+import { validateSparseCheckout } from '../shared/sparse-checkout.js';
+import { GIT_REF_PATTERN } from '../shared/repo-validation.js';
+import { mergedUnitPrDelivered } from '../shared/unit-pr-delivery.js';
 import gremlin from 'gremlin';
 import { PartitionStrategy } from 'gremlin/lib/process/traversal-strategy.js';
 import { createHash, randomUUID, randomBytes } from 'node:crypto';
@@ -32,11 +42,26 @@ import {
   InvokeAgentRuntimeCommand,
 } from '@aws-sdk/client-bedrock-agentcore';
 import { requirePlatformAdmin } from '../shared/authz.js';
+import { COMPOSE_GRANT_TTL_SECONDS } from '../shared/gateway-grant.js';
+import { gatewayGrantIssuerFromEnv } from '../shared/gateway-grant-issuer.js';
+import { GatewayGrantRetirementError } from '../shared/gateway-grant-retirement.js';
+import {
+  createGrantRetirement,
+  grantRetirementUnavailable,
+  grantRetirementUnrecorded,
+  StaleRunRequestError,
+  staleRunRequest,
+} from './grant-retirement.js';
 import {
   isEnvironmentResolutionError,
   resolveEnvironmentSnapshot,
 } from '../shared/environment-snapshot.js';
-import { previewDelivery, deliveryView, currentDelivery } from '../shared/final-delivery.js';
+import {
+  previewDelivery,
+  deliveryView,
+  recordedPullRequests,
+  usesLegacyPrRecords,
+} from '../shared/final-delivery.js';
 import { runtimeTargetInput } from '../shared/runtime-target.js';
 import {
   GRANT_AUTONOMY_OPTION,
@@ -60,37 +85,81 @@ import {
   CONSTRUCTION_AUTONOMY_MODES,
   isHumanTaskAnswerStatus,
   isLaneResumeInFlight,
+  humanTaskKey,
 } from '../shared/v2-process-keys.js';
 import { deleteIntentCascade, IntentRunningError } from '../shared/intent-deletion.js';
 import { buildResponse } from '../shared/response.js';
 import { logSafeEventIfEnabled } from '../shared/safe-event-logger.js';
-import { fetchMembershipRole, projectTrackersFoldStep, mapBinding } from '../shared/trackers.js';
-import { signRealtimeToken } from '../shared/realtime-token.js';
-import { parseCliModels, mergeCliModels } from '../shared/cli-models.js';
+import { projectTrackersFoldStep, mapBinding } from '../shared/trackers.js';
+import { fetchMembershipRole } from '../shared/space-membership.js';
+import { parseStageDocument, signRealtimeToken } from '../shared/realtime-token.js';
+import {
+  parseCliModels,
+  mergeCliModels,
+  patchCliModels,
+  describeCliModelsChange,
+} from '../shared/cli-models.js';
 import { parseTierModels, mergeTierModels } from '../shared/tier-models.js';
 import { validateMcpServers, validateMcpServersJson } from '../shared/mcp-validator.js';
+import {
+  RUNTIME_MCP_GATEWAY_ONLY,
+  RUNTIME_MCP_GATEWAY_ONLY_MESSAGE,
+  gatewayOnlyMcp,
+  hasDirectMcpServers,
+} from '../shared/runtime-mcp-policy.js';
 import {
   loadWorkflowScopes,
   loadExecutionPlan,
   listMergedBlocks,
 } from '../shared/v2-workflow-plan.js';
 import { stageInstanceId as planStageInstanceId } from '../shared/v2-execution-plan.js';
+import {
+  isSectionGate,
+  sectionGateRoleAccess,
+  sectionGateStageIds,
+} from '../shared/stage-responsibilities.js';
+import { mayActOnStages } from '../shared/intent-stage-permissions.js';
 import { createIntentMethodologyLoader } from '../shared/intent-methodology.js';
-import { effectiveStageSkipping, normalizeSkipStageIds } from '../shared/stage-skip.js';
+import {
+  effectiveStageSkipping,
+  normalizeSkipStageIds,
+  stageSkipBlockReason,
+} from '../shared/stage-skip.js';
+import {
+  NATIVE_ENGINE,
+  isNativeExecution,
+  nativeUnsupportedInputError,
+  normalizeEngine,
+  readNativeExecution,
+} from '../shared/native-execution.js';
 import {
   describeAidlcSettingsChange,
   normalizeAidlcSettings,
 } from '../shared/intent-aidlc-settings.js';
+import {
+  describeConversationLanguageChange,
+  normalizeConversationLanguage,
+  parseStoredConversationLanguage,
+} from '../shared/conversation-language.js';
 import {
   assertPrStrategySupported,
   draftlessProviders,
   effectivePrStrategy,
   normalizePlatformPrStrategy,
 } from '../shared/pr-strategy.js';
+import {
+  effectiveLaneSyncPolicy,
+  normalizePlatformLaneSyncPolicy,
+} from '../shared/lane-sync-policy.js';
 import { repoProvider as sharedRepoProvider } from '../shared/repo-provider.js';
 import { normalizeComposedGrid, pruneSkipsForGrid } from '../shared/composed-grid.js';
 import { matchScopeByKeywords } from '../shared/compose-match.js';
-import { makePriceResolver, costForMetrics, modelFamily } from '../shared/model-pricing.js';
+import {
+  makePriceResolver,
+  costForMetrics,
+  modelFamily,
+  parsePriceTable,
+} from '../shared/model-pricing.js';
 import { aggregateMetrics, rollupAggregates } from '../shared/metric-classification.js';
 import { qualifyAgentAuthRuntime } from '../shared/agent-auth-runtime-capabilities.js';
 import { broadcastToIntentChannel } from '../shared/ws-fanout.js';
@@ -104,11 +173,12 @@ import {
   archiveArtifactsForStages,
   artifactAliases,
   artifactLogicalKeyFromRow,
-  legacyVersionId,
   readCheckpointArtifactVersions,
+  readArtifactContents,
   readIntentArtifactEntries,
   selectCanonicalArtifact,
 } from '../shared/artifact-versioning.js';
+import { fetchArtifactHistory } from '../shared/artifact-history.js';
 import { htmlArtifactRefusal } from '../shared/html-artifact.js';
 import { pinCustomRuleVersions } from '../shared/custom-rule-versions.js';
 import { canonicalJson, checkpointProjection } from '../shared/workflow-checkpoint.js';
@@ -125,6 +195,8 @@ import {
 import { AIDLC_RELEASE_IMPORTER_REVISION, readReleaseManifest } from '../shared/aidlc-release.js';
 import { blockPk, versionSk } from '../shared/blocks.js';
 import { profileFor } from '../shared/aidlc-compatibility-profiles.js';
+import { resolveNativeExportSource } from './native-export-source.js';
+import { renamedFromRelease, sameMethodologyContent } from '../shared/native-export-blocks.js';
 import {
   loadReleaseClosure,
   methodologyReleasePinFromManifest,
@@ -153,15 +225,20 @@ import {
   createNativeExport,
   EXPORT_MISCONFIGURED,
   EXPORT_SOURCE_UNAVAILABLE,
+  loadReleaseDistribution,
 } from './native-export.js';
 import {
   ATTACHMENT_UPLOAD_TTL_SECONDS,
   activePendingAttachments,
   attachmentCapacityError,
+  attachmentQuestionIndexError,
   attachmentCommittedKey,
   attachmentStagingKey,
   createAttachmentCleanupService,
   pendingAttachmentDeletions,
+  resolveGateAttachments,
+  GATE_ATTACHMENT_TTL_MS,
+  GATE_ATTACHMENTS_UNSUPPORTED,
   validateAttachmentDescriptor,
 } from './attachments.js';
 import {
@@ -229,14 +306,164 @@ const attachmentCleanup = createAttachmentCleanupService({
 const attachmentEventKey = /^intent-attachments\/staging\/([^/]+)\/([^.]+)(\.[a-z0-9]+)$/i;
 const ATTACHMENT_PROMOTION_CAS_ATTEMPTS = 4;
 
-const issueInvocationAgentCredentialGrant = async (request) =>
-  (await prepareAgentInvocation({ ...request, legacyExecution: true }, { ssm }))
-    .agentCredentialGrant;
+// The grant plus the sandbox policy the runtime applies to a DRAFT.
+const prepareInvocationAgentAuth = (request) =>
+  prepareAgentInvocation({ ...request, legacyExecution: true }, { ssm });
 
-// Finalizes a browser upload after S3 emits Object Created: verify it against
-// its DynamoDB reservation, copy the exact object version from staging to the
-// committed prefix, then atomically attach it to the intent. Revision conflicts
-// roll back the losing copy and retry with fresh intent metadata.
+// Null unless the deployment enabled engine data: Terraform wires this
+// Lambda's GATEWAY_GRANT_KEY_ID only then.
+const gatewayGrantIssuer = gatewayGrantIssuerFromEnv();
+const {
+  issueSyncGatewayGrant,
+  relaunchWithoutPendingGrants,
+  retireExecutionGrants,
+  retireExecutionGrantsOrRefuse,
+  retirePendingGrantsOrRefuse,
+} = createGrantRetirement({ ddb, store, logger, issueGatewayGrant: gatewayGrantIssuer });
+
+const withCurrentAnswerAttachments = async (meta) =>
+  meta.answerAttachments?.length
+    ? {
+        ...meta,
+        answerAttachments: currentAnswerAttachments(
+          meta,
+          await store.getApprovalGuidanceRecords(meta.executionId),
+        ),
+      }
+    : meta;
+
+const loadAttachmentPromotion = async (intentId, attachmentId, key) => {
+  let meta = await store.getExecution(intentId, { consistentRead: true });
+  if (!meta) return null;
+  meta = await attachmentCleanup.retryPendingDeletions(meta);
+  meta = await withCurrentAnswerAttachments(meta);
+
+  // Delayed S3 events must still be able to consume their reservation. Expiry
+  // limits allocation and Start, not the backend's durable upload record.
+  const pending = Array.isArray(meta.pendingAttachmentUploads) ? meta.pendingAttachmentUploads : [];
+  const allocation = pending.find(
+    (attachment) => attachment.attachmentId === attachmentId && attachment.s3Key === key,
+  );
+  if (!allocation) return null;
+  const gate = allocation.humanTaskId
+    ? await store.getHumanTask(intentId, allocation.humanTaskId, { consistentRead: true })
+    : null;
+  if (allocation.humanTaskId) {
+    if (
+      gate?.status !== 'pending' ||
+      (gate.orchestratorRunId ?? null) !== allocation.orchestratorRunId
+    )
+      return null;
+  } else if (meta.status !== 'DRAFT') {
+    throw new Error(`Attachment upload arrived after intent ${intentId} left DRAFT`);
+  }
+  const descriptor = validateAttachmentDescriptor(allocation);
+  if (!descriptor.value) return null;
+  const current = Array.isArray(meta.attachments) ? meta.attachments : [];
+  return { meta, pending, allocation, gate, descriptor: descriptor.value, current };
+};
+
+const verifyAttachmentUpload = async (allocation, eventVersionId) => {
+  const head = await s3.send(
+    new HeadObjectCommand({
+      Bucket: ARTIFACTS_BUCKET(),
+      Key: allocation.s3Key,
+      ...(eventVersionId ? { VersionId: eventVersionId } : {}),
+    }),
+  );
+  if (
+    head.ContentType?.toLowerCase().split(';')[0] !== allocation.mimeType ||
+    head.ContentLength !== allocation.size ||
+    !head.VersionId
+  ) {
+    throw new Error(`Attachment upload did not match reservation: ${allocation.s3Key}`);
+  }
+  return { versionId: head.VersionId };
+};
+
+const validateAttachmentPromotionCapacity = ({ meta, pending, allocation, gate }) => {
+  if (!gate) return;
+  // A delayed event can outlive its reservation and the user can have
+  // allocated more files meanwhile. Recheck before committing its bytes.
+  const capacityError = attachmentCapacityError(
+    {
+      ...meta,
+      pendingAttachmentUploads: pending.filter(
+        (entry) => entry.attachmentId !== allocation.attachmentId,
+      ),
+    },
+    [allocation],
+  );
+  if (capacityError) throw new Error(capacityError);
+};
+
+const copyAttachmentUpload = async (intentId, { allocation, descriptor, gate }, source) => {
+  const committedKey = attachmentCommittedKey(
+    intentId,
+    allocation.attachmentId,
+    descriptor.extension,
+  );
+  const copy = await s3.send(
+    new CopyObjectCommand({
+      Bucket: ARTIFACTS_BUCKET(),
+      Key: committedKey,
+      CopySource: `${ARTIFACTS_BUCKET()}/${allocation.s3Key}?versionId=${encodeURIComponent(source.versionId)}`,
+    }),
+  );
+  if (!copy.VersionId)
+    throw new Error(`Attachment promotion was not versioned: ${allocation.s3Key}`);
+  return {
+    attachmentId: allocation.attachmentId,
+    filename: allocation.filename,
+    mimeType: allocation.mimeType,
+    size: allocation.size,
+    s3Key: committedKey,
+    s3VersionId: copy.VersionId,
+    uploadedBy: allocation.uploadedBy ?? null,
+    uploadedByName: allocation.uploadedByName ?? null,
+    uploadedAt: new Date().toISOString(),
+    ...(allocation.source ? { source: allocation.source } : {}),
+    ...(gate
+      ? { humanTaskId: gate.humanTaskId, questionIndex: allocation.questionIndex ?? null }
+      : {}),
+  };
+};
+
+const saveAttachmentPromotion = (
+  intentId,
+  { meta, allocation, gate, current, pending },
+  committed,
+) =>
+  store.updateExecution({
+    executionId: intentId,
+    ...(gate
+      ? {
+          ifOrchestratorRunId: allocation.orchestratorRunId,
+          answerAttachments: meta.answerAttachments ?? [],
+          pendingGateAttachments: [...(meta.pendingGateAttachments ?? []), committed],
+          additionalWrites: [pendingGateCheck(intentId, gate.humanTaskId)],
+        }
+      : { fromStatus: 'DRAFT', attachments: [...current, committed] }),
+    ifAttachmentRevision: Number(meta.attachmentRevision ?? 0),
+    pendingAttachmentUploads: pending.filter(
+      (attachment) => attachment.attachmentId !== allocation.attachmentId,
+    ),
+  });
+
+const deleteAttachmentStagingVersion = (key, versionId) =>
+  s3
+    .send(
+      new DeleteObjectCommand({
+        Bucket: ARTIFACTS_BUCKET(),
+        Key: key,
+        VersionId: versionId,
+      }),
+    )
+    .catch((error) => logger.error('Attachment staging cleanup failed', error, { key }));
+
+// Finalizes a browser upload after S3 emits Object Created. Each retry reloads
+// the reservation and gate; every copy uses the same verified staging version.
+// A revision conflict rolls back only the losing copy before retrying.
 const ingestAttachmentUpload = async (event) => {
   const key = event.detail.object.key;
   const match = attachmentEventKey.exec(key);
@@ -246,91 +473,25 @@ const ingestAttachmentUpload = async (event) => {
   let source;
 
   for (let attempt = 0; attempt < ATTACHMENT_PROMOTION_CAS_ATTEMPTS; attempt += 1) {
-    const meta = await store.getExecution(intentId);
-    if (!meta) return;
-    if (meta.status !== 'DRAFT') {
-      throw new Error(`Attachment upload arrived after intent ${intentId} left DRAFT`);
-    }
-    // Delayed S3 events must still be able to consume their reservation. Expiry
-    // limits allocation and Start, not the backend's durable upload record.
-    const pending = Array.isArray(meta.pendingAttachmentUploads)
-      ? meta.pendingAttachmentUploads
-      : [];
-    const allocation = pending.find(
-      (attachment) => attachment.attachmentId === attachmentId && attachment.s3Key === key,
-    );
-    if (!allocation) return;
-    const descriptor = validateAttachmentDescriptor(allocation);
-    if (!descriptor.value) return;
-    if (!source) {
-      const head = await s3.send(
-        new HeadObjectCommand({
-          Bucket: ARTIFACTS_BUCKET(),
-          Key: key,
-          ...(eventVersionId ? { VersionId: eventVersionId } : {}),
-        }),
-      );
-      if (
-        head.ContentType?.toLowerCase().split(';')[0] !== allocation.mimeType ||
-        head.ContentLength !== allocation.size ||
-        !head.VersionId
-      ) {
-        throw new Error(`Attachment upload did not match reservation: ${key}`);
-      }
-      source = { versionId: head.VersionId };
-    }
-
-    const current = Array.isArray(meta.attachments) ? meta.attachments : [];
-    if (current.some((attachment) => attachment.attachmentId === attachmentId)) {
-      await s3
-        .send(
-          new DeleteObjectCommand({
-            Bucket: ARTIFACTS_BUCKET(),
-            Key: key,
-            VersionId: source.versionId,
-          }),
-        )
-        .catch((error) => logger.error('Attachment staging cleanup failed', error, { key }));
+    const promotion = await loadAttachmentPromotion(intentId, attachmentId, key);
+    if (!promotion) return;
+    source ??= await verifyAttachmentUpload(promotion.allocation, eventVersionId);
+    validateAttachmentPromotionCapacity(promotion);
+    if (promotion.current.some((attachment) => attachment.attachmentId === attachmentId)) {
+      await deleteAttachmentStagingVersion(key, source.versionId);
       return;
     }
 
-    const committedKey = attachmentCommittedKey(intentId, attachmentId, descriptor.value.extension);
-    const copy = await s3.send(
-      new CopyObjectCommand({
-        Bucket: ARTIFACTS_BUCKET(),
-        Key: committedKey,
-        CopySource: `${ARTIFACTS_BUCKET()}/${key}?versionId=${encodeURIComponent(source.versionId)}`,
-      }),
-    );
-    if (!copy.VersionId) throw new Error(`Attachment promotion was not versioned: ${key}`);
-    const committed = {
-      attachmentId,
-      filename: allocation.filename,
-      mimeType: allocation.mimeType,
-      size: allocation.size,
-      s3Key: committedKey,
-      s3VersionId: copy.VersionId,
-      uploadedBy: allocation.uploadedBy ?? null,
-      uploadedAt: new Date().toISOString(),
-      ...(allocation.source ? { source: allocation.source } : {}),
-    };
+    const committed = await copyAttachmentUpload(intentId, promotion, source);
     try {
-      await store.updateExecution({
-        executionId: intentId,
-        fromStatus: 'DRAFT',
-        ifAttachmentRevision: Number(meta.attachmentRevision ?? 0),
-        attachments: [...current, committed],
-        pendingAttachmentUploads: pending.filter(
-          (attachment) => attachment.attachmentId !== attachmentId,
-        ),
-      });
+      await saveAttachmentPromotion(intentId, promotion, committed);
     } catch (error) {
       if (error?.name !== 'ConditionalCheckFailedException') throw error;
       await s3.send(
         new DeleteObjectCommand({
           Bucket: ARTIFACTS_BUCKET(),
-          Key: committedKey,
-          VersionId: copy.VersionId,
+          Key: committed.s3Key,
+          VersionId: committed.s3VersionId,
         }),
       );
       if (attempt + 1 === ATTACHMENT_PROMOTION_CAS_ATTEMPTS) throw error;
@@ -339,17 +500,9 @@ const ingestAttachmentUpload = async (event) => {
     await broadcastToIntentChannel(intentId, {
       action: 'intent.attachments',
       intentId,
-      projectId: meta.projectId,
+      projectId: promotion.meta.projectId,
     }).catch(() => {});
-    await s3
-      .send(
-        new DeleteObjectCommand({
-          Bucket: ARTIFACTS_BUCKET(),
-          Key: key,
-          VersionId: source.versionId,
-        }),
-      )
-      .catch((error) => logger.error('Attachment staging cleanup failed', error, { key }));
+    await deleteAttachmentStagingVersion(key, source.versionId);
     return;
   }
 };
@@ -564,9 +717,58 @@ const validateBaseBranches = (input, repos) => {
     if (typeof branchName !== 'string' || !branchName.trim()) {
       return { error: `baseBranches.${repoUrl} must be a non-empty branch name` };
     }
+    if (!isGitBranchName(branchName.trim())) {
+      return { error: `baseBranches.${repoUrl} is not a valid branch name` };
+    }
     out[repoUrl] = branchName.trim();
   }
   return { value: Object.keys(out).length ? out : null };
+};
+
+// A name `git check-ref-format --branch` accepts, capped at 200 characters.
+// Base branches come from the code host's branch list, so any name git allows
+// must pass (`feature/#42`, `release+1.2`, non-ASCII); what git refuses is
+// also what would reach it as an option or revision: a leading `-`, `..`,
+// `@{`, whitespace, control characters and `~^:?*[\`, plus the path rules
+// (no empty component, no component that starts with `.` or ends with
+// `.lock`, no trailing `.`). Stricter than git only for `@` alone (read as
+// HEAD) and non-ASCII whitespace.
+const isGitBranchName = (value) =>
+  typeof value === 'string' &&
+  value.length > 0 &&
+  value.length <= 200 &&
+  value !== '@' &&
+  value !== 'HEAD' &&
+  !value.startsWith('-') &&
+  !value.includes('..') &&
+  !value.includes('@{') &&
+  !/[\p{Cc}\s~^:?*[\\]/u.test(value) &&
+  !value.endsWith('.') &&
+  value.split('/').every((part) => part !== '' && !part.startsWith('.') && !part.endsWith('.lock'));
+
+// A caller-chosen working branch is also pushed and used as the prefix of the
+// unit-lane branches `<branch>--s<k>-unit-<slug>`, so it is held to a plain
+// charset (`[A-Za-z0-9._/-]`), no `refs/` spelling, and no `--` or trailing
+// `-`, which would collide with those lane branches.
+const isSafeIntentBranch = (value) =>
+  isGitBranchName(value) &&
+  GIT_REF_PATTERN.test(value) &&
+  !value.startsWith('refs/') &&
+  !value.includes('--') &&
+  !value.endsWith('-');
+
+// The 400 body for a create request whose working branch or single base
+// branch is not usable, or null. Both create paths (platform and native) call
+// it before anything is written; per-repository bases are checked by
+// validateBaseBranches.
+const newIntentBranchError = (data) => {
+  if (data.baseBranch && !isGitBranchName(data.baseBranch)) {
+    return { error: 'baseBranch is not a valid branch name' };
+  }
+  if (data.branch && !isSafeIntentBranch(data.branch)) {
+    return { error: 'branch is not a valid branch name' };
+  }
+  return null;
 };
 
 const getConnection = async () => {
@@ -579,36 +781,54 @@ const getConnection = async () => {
   return new DriverRemoteConnection(url, { headers });
 };
 
-// Model pricing (READ path). Prices live in SSM (`${prefix}/model-pricing`, a
-// family→{input,output} JSON that the agents lambda refreshes from the AWS Price
-// List API — this lambda never calls Pricing, so it needs no extra SDK client).
-// We cache the built resolver for the container's life. The static fallback baked
-// into model-pricing.js means cost is always computable even before the first
-// refresh has populated SSM. Best-effort: any failure degrades to the seed and
-// never breaks the intent GET.
+// Model pricing (READ path). Prices live in SSM (`${prefix}/model-pricing`, the
+// table the agents lambda builds from the AWS Price List API — this lambda
+// never calls Pricing, so it needs no extra SDK client). There is no built-in
+// price: until the table exists cost is reported as unavailable (`priced:
+// false`), and the next read picks the table up. Best-effort: a failure never
+// breaks the intent GET.
 const MODEL_PRICING_SSM_PREFIX = () => process.env.AGENT_SETTINGS_SSM_PREFIX || '';
-const PRICING_TTL_MS = 6 * 60 * 60 * 1000; // re-read SSM at most every 6h
-let cachedPricing = null; // { resolver, at }
+const PRICING_TTL_MS = 15 * 60 * 1000; // re-read SSM at most every 15 minutes
+const PRICING_RETRY_MS = 60 * 1000; // wait this long after a failed read
+let cachedPricing = null; // { resolver, nextReadAt }
 
+// The stored table, or null when the parameter is missing or does not hold a
+// table of the current format. Throws when SSM could not be read.
 const loadPricingTable = async () => {
   const prefix = MODEL_PRICING_SSM_PREFIX();
-  if (!prefix) return {};
+  if (!prefix) return null;
   try {
     const res = await ssm.send(new GetParameterCommand({ Name: `${prefix}/model-pricing` }));
-    const parsed = JSON.parse(res.Parameter?.Value || '{}');
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {}; // not yet populated / unreadable → static fallback prices this run
+    return parsePriceTable(res.Parameter?.Value ?? '');
+  } catch (error) {
+    if (error?.name === 'ParameterNotFound') return null;
+    throw error;
   }
 };
 
+// A read that succeeds is the truth: a table prices, and a missing, unreadable
+// or old-format parameter prices nothing (it is not cached, so the first
+// refresh after a deployment shows up on the next read). A read that FAILS says
+// nothing about the table: the resolver of the last successful read keeps being
+// used, the read is retried after PRICING_RETRY_MS, and with nothing read yet
+// cost is unavailable.
 const getPriceResolver = async () => {
-  if (cachedPricing && Date.now() - cachedPricing.at < PRICING_TTL_MS) {
+  if (cachedPricing && Date.now() < cachedPricing.nextReadAt) return cachedPricing.resolver;
+  let table;
+  try {
+    table = await loadPricingTable();
+  } catch (error) {
+    logger.warn('[pricing] price table read failed; keeping the last one read', {
+      error: error?.message,
+    });
+    cachedPricing = {
+      resolver: cachedPricing?.resolver ?? makePriceResolver(null),
+      nextReadAt: Date.now() + PRICING_RETRY_MS,
+    };
     return cachedPricing.resolver;
   }
-  const table = await loadPricingTable().catch(() => ({}));
   const resolver = makePriceResolver(table);
-  cachedPricing = { resolver, at: Date.now() };
+  cachedPricing = table ? { resolver, nextReadAt: Date.now() + PRICING_TTL_MS } : null;
   return resolver;
 };
 
@@ -736,8 +956,13 @@ const prepareMcpLaunch = async (g, meta) => {
     global: {},
     project: meta.customMcpServers ?? {},
   };
+  // gateway_only: a snapshot with direct MCP servers can never be dispatched.
+  // It is re-read like an invalid one, so removing the servers and retrying
+  // repairs the intent; servers that are still configured refuse the launch.
+  const gatewayOnly = gatewayOnlyMcp();
   if (
     meta.status !== 'DRAFT' &&
+    !(gatewayOnly && hasDirectMcpServers(pinned)) &&
     ['global', 'project'].every((tier) => validateMcpServers(pinned[tier] ?? {}).valid)
   ) {
     return { update: {} };
@@ -783,6 +1008,15 @@ const prepareMcpLaunch = async (g, meta) => {
       };
     }
     mcpServersByTier[tier] = JSON.parse(raw);
+  }
+  if (gatewayOnly && hasDirectMcpServers(mcpServersByTier)) {
+    return {
+      statusCode: 400,
+      error: {
+        code: RUNTIME_MCP_GATEWAY_ONLY,
+        error: `Cannot start the runtime: ${RUNTIME_MCP_GATEWAY_ONLY_MESSAGE}`,
+      },
+    };
   }
   // Keep explicit empty maps: null would reactivate legacy customMcpServers in
   // the orchestrator when the user removed every server to repair the intent.
@@ -830,6 +1064,20 @@ const fetchPlatformPrStrategy = async () => {
     return normalizePlatformPrStrategy(res.Parameter?.Value);
   } catch {
     return 'intent-pr';
+  }
+};
+
+// Read the platform lane sync policy (shared/lane-sync-policy.js). Fail-safe
+// to none: an unavailable setting leaves lanes as they are until merge-back.
+const fetchPlatformLaneSyncPolicy = async () => {
+  const prefix = AGENT_SETTINGS_SSM_PREFIX();
+  if (!prefix) return 'none';
+  try {
+    const res = await ssm.send(new GetParameterCommand({ Name: `${prefix}/lane-sync-policy` }));
+    return normalizePlatformLaneSyncPolicy(res.Parameter?.Value);
+  } catch (error) {
+    logger.warn('lane sync policy unreadable; snapshotting none', { error: error?.message });
+    return 'none';
   }
 };
 
@@ -973,10 +1221,17 @@ const fetchProjectConfig = async (g, projectId) => {
     // Per-project stage-skipping override ('default'|'enabled'|'disabled');
     // 'default' inherits the platform SSM setting (shared/stage-skip.js).
     stageSkipping: getVal(v, 'stage_skipping') || 'default',
+    // Per-project lane sync override ('default'|'none'|'before-stage').
+    laneSyncPolicy: getVal(v, 'lane_sync_policy') || 'default',
     cliModels: Object.keys(cliModels).length ? cliModels : null,
     tierModels: Object.keys(tierModels).length ? tierModels : null,
     mcpServersByTier: hasMcpServers ? mcpServersByTier : null,
     customRules: customRules.length ? customRules : null,
+    // Conversation language for agent prose (#784): the resolved
+    // { tag, englishName, nativeName } the projects lambda stored, or null
+    // (unset — no language instruction). Snapshotted onto the intent META at
+    // create; later space edits do not retarget existing intents.
+    conversationLanguage: parseStoredConversationLanguage(getVal(v, 'conversation_language')),
     environmentId: getVal(v, 'environment_id') || 'standard',
     repos: ordered,
     repoProviders,
@@ -1007,19 +1262,23 @@ const resolveWorkflowVersion = async (workflowId) => {
 
 // Read the intent's artifact subgraph (Intent --CONTAINS--> Artifact). Returns a
 // compact snapshot for the IntentView. Empty when the intent hasn't started.
-const fetchArtifacts = async (g, intentId) => {
-  const rows = await readIntentArtifactEntries(g, intentId);
+const readArtifactHeads = async (g, intentId, options) => {
+  const rows = await readIntentArtifactEntries(g, intentId, options);
   const groups = new Map();
   for (const row of rows) {
     const key = artifactLogicalKeyFromRow(row, intentId);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(row);
   }
-  return [...groups.values()]
-    .map((group) => ({ group, head: selectCanonicalArtifact(group) }))
-    .filter(({ head }) => head && !head.superseded_at)
-    .map(({ group, head }) => mapArtifactHead(head, group.length - 1));
+  return [...groups.entries()]
+    .map(([logicalKey, group]) => ({ logicalKey, group, head: selectCanonicalArtifact(group) }))
+    .filter(({ head }) => head && !head.superseded_at);
 };
+
+const fetchArtifacts = async (g, intentId) =>
+  (await readArtifactHeads(g, intentId)).map(({ group, head }) =>
+    mapArtifactHead(head, group.length - 1),
+  );
 
 const mapArtifactHead = (row, legacyVersionCount = 0) => ({
   id: row.id,
@@ -1082,11 +1341,13 @@ const fetchPullRequests = async (g, intentId) => {
   }));
 };
 
+const fetchArtifactRow = async (g, intentId, artifactId) =>
+  artifactRowFromEntries(await readIntentArtifactEntries(g, intentId), intentId, artifactId);
+
 // One artifact by id, scoped to the intent (agent-chosen artifact ids are only
 // unique within an intent — a bare id match could bind to a foreign intent's
 // same-id vertex). Compact shape for the edit routes.
-const fetchArtifactRow = async (g, intentId, artifactId) => {
-  const rows = await readIntentArtifactEntries(g, intentId);
+const artifactRowFromEntries = (rows, intentId, artifactId) => {
   const logicalKeys = new Set(
     rows
       .filter((row) => row.id === artifactId || artifactAliases(row).includes(artifactId))
@@ -1099,82 +1360,13 @@ const fetchArtifactRow = async (g, intentId, artifactId) => {
   return {
     id: row.id,
     vertexId: row.vertexId,
+    stageInstanceId: row.created_by_stage_instance_id ?? null,
     artifactType: row.artifact_type ?? null,
     title: row.title ?? null,
     supersededAt: row.superseded_at ?? null,
     collaborationEpoch: row.collaboration_epoch ?? null,
     editRevision: row.edit_revision ?? null,
   };
-};
-
-const versionSummary = (row, { versionId = row.id, legacy = false } = {}) => ({
-  versionId,
-  artifactId: row.artifact_id ?? row.id,
-  generation: Math.max(1, Number(row.generation) || 1),
-  artifactType: row.artifact_type ?? null,
-  title: row.title ?? null,
-  stageInstanceId: row.created_by_stage_instance_id ?? null,
-  stageAttempt: Number(row.stage_attempt) || 0,
-  sectionIndex:
-    row.section_index === undefined || row.section_index === '' ? null : Number(row.section_index),
-  unitSlug: row.unit_slug || null,
-  archivedAt: row.archived_at ?? row.updated_at ?? row.created_at ?? null,
-  restartId: row.restart_id ?? null,
-  restartReason: row.restart_reason ?? (legacy ? 'Legacy artifact record' : null),
-  actor: row.archived_by ?? null,
-  createdAt: row.created_at ?? null,
-  editedAt: row.edited_at ?? null,
-  editedByName: row.edited_by_name ?? null,
-  contentLength: Number(row.content_length) || Buffer.byteLength(String(row.content ?? ''), 'utf8'),
-  contentType: row.content_type ?? 'text/markdown',
-  contentHash: row.content_hash ?? null,
-  legacy,
-});
-
-const fetchArtifactHistory = async (g, intentId, artifactId) => {
-  const rows = await readIntentArtifactEntries(g, intentId);
-  const groups = new Map();
-  for (const row of rows) {
-    const key = artifactLogicalKeyFromRow(row, intentId);
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(row);
-  }
-  const candidates = [...groups.values()]
-    .filter((group) =>
-      group.some((row) => row.id === artifactId || artifactAliases(row).includes(artifactId)),
-    )
-    .map((group) => ({ group, head: selectCanonicalArtifact(group) }));
-  const selected = selectCanonicalArtifact(candidates.map(({ head }) => head).filter(Boolean));
-  const entry = candidates.find(({ head }) => head?.vertexId === selected?.vertexId);
-  if (!entry?.head) return null;
-
-  const versionRows = (
-    await g.V(entry.head.vertexId).out('HAS_VERSION').valueMap(true).toList()
-  ).map((row) => {
-    const flat = {};
-    for (const [key, value] of row.entries()) {
-      if (typeof key === 'string') flat[key] = Array.isArray(value) ? value[0] : value;
-    }
-    return flat;
-  });
-  const legacyRows = entry.group.filter((row) => row.vertexId !== entry.head.vertexId);
-  const versions = [
-    ...versionRows.map((row) => ({
-      summary: versionSummary(row),
-      row,
-    })),
-    ...legacyRows.map((row) => {
-      const versionId = legacyVersionId(row);
-      return {
-        summary: versionSummary(row, { versionId, legacy: true }),
-        row: { ...row, id: versionId, artifact_id: entry.head.id },
-      };
-    }),
-  ].toSorted((a, b) => {
-    const byGeneration = b.summary.generation - a.summary.generation;
-    return byGeneration || String(b.summary.archivedAt).localeCompare(String(a.summary.archivedAt));
-  });
-  return { head: entry.head, versions };
 };
 
 const fetchInfluencedArtifacts = async (g, questionId) => {
@@ -1287,8 +1479,8 @@ const mirrorSteeringVertex = async ({ g, intentId, steer }) => {
 };
 
 // The only `detail` fields a durable timeline event forwards to the browser.
-// Numeric round counters, nothing else: the rest of `detail` is verbatim agent
-// text, authorization ids and sensor internals that the feed must not leak.
+// Round counters and a document reference: the rest of `detail` is verbatim
+// agent text, authorization ids and sensor internals the feed must not leak.
 const TIMELINE_DETAIL_NUMBERS = ['round', 'maxRounds'];
 
 const timelineEventDetail = (detail) => {
@@ -1298,7 +1490,26 @@ const timelineEventDetail = (detail) => {
     const value = Number(detail[key]);
     if (Number.isFinite(value)) picked[key] = value;
   }
+  if (typeof detail.artifactId === 'string' && detail.artifactId.trim()) {
+    picked.artifactId = detail.artifactId;
+  }
   return Object.keys(picked).length > 0 ? { detail: picked } : {};
+};
+
+// Sensor `detail` as the detail DTO carries it. Coverage sensors record every
+// artifact they checked (headings, consumes, counts) and script sensors their
+// file provenance: megabytes on a long run, none of it rendered. Keep only the
+// artifact entries that explain a failure (`reason`), in the fields the UI reads.
+const sensorRunDetail = (detail) => {
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return detail ?? null;
+  const { artifacts, provenance: _provenance, ...rest } = detail;
+  if (!Array.isArray(artifacts)) return artifacts === undefined ? rest : { ...rest, artifacts };
+  return {
+    ...rest,
+    artifacts: artifacts
+      .filter((a) => a && typeof a === 'object' && a.reason)
+      .map((a) => ({ artifact: a.artifact, reason: a.reason, id: a.id ?? null })),
+  };
 };
 
 const buildGateAnswerEvents = async (g, gates) => {
@@ -1319,6 +1530,7 @@ const buildGateAnswerEvents = async (g, gates) => {
       humanTaskId: gate.humanTaskId,
       questions: gate.questions ?? null,
       answer: gate.answer ?? null,
+      attachments: gate.attachments ?? [],
       answeredBy: gate.answeredBy ?? null,
       answeredByName: gate.answeredByName ?? null,
       artifacts,
@@ -1401,15 +1613,21 @@ const mapIntent = (meta) => ({
   prompt: meta.prompt ?? null,
   draftRevision: meta.draftRevision ?? 0,
   status: meta.status,
+  // Only a native intent carries `engine` and `primaryRepo`. OMITTED, not
+  // nulled, for a platform intent, so its DTO stays byte-identical.
+  ...(meta.engine ? { engine: meta.engine } : {}),
+  ...(meta.primaryRepo ? { primaryRepo: meta.primaryRepo } : {}),
   branch: meta.branch ?? null,
   baseBranch: meta.baseBranch ?? null,
   baseBranches: meta.baseBranches ?? null,
+  sparseCheckout: meta.sparseCheckout ?? null,
   repos: meta.repos ?? null,
   repoProviders: meta.repoProviders ?? null,
   gitProvider: meta.gitProvider ?? null,
   workflowId: meta.workflowId,
   workflowVersion: meta.workflowVersion ?? null,
   aidlcRepoRef: meta.aidlcRepoRef ?? null,
+  ...(meta.methodologyReleaseTest ? { methodologyReleaseTest: true } : {}),
   methodologyRelease: meta.methodologyRelease
     ? {
         ...meta.methodologyRelease,
@@ -1425,8 +1643,15 @@ const mapIntent = (meta) => ({
   failure: mapExecutionFailure(meta),
   rewindFromStageId: meta.rewindFromStageId ?? null,
   // Set only while a recorded gate answer still needs its durable callback
-  // completed — the frontend renders the Resume run action off this.
-  resumeRequired: meta.resumeRequired ?? null,
+  // completed — the frontend renders the Resume run action off this. The
+  // callback id is run-control authority (whoever holds it can complete or fail
+  // the parked run), so it stays in META and is never part of the DTO.
+  resumeRequired: meta.resumeRequired
+    ? {
+        humanTaskId: meta.resumeRequired.humanTaskId ?? null,
+        answeredAt: meta.resumeRequired.answeredAt ?? null,
+      }
+    : null,
   agentCli: meta.agentCli ?? null,
   credentialSource: meta.credentialBinding?.source ?? null,
   credentialConnection:
@@ -1442,6 +1667,7 @@ const mapIntent = (meta) => ({
   constructionGateAutonomy: meta.constructionGateAutonomy ?? null,
   prStrategy: meta.prStrategy ?? null,
   stageSkipping: meta.stageSkipping ?? null,
+  laneSyncPolicy: meta.laneSyncPolicy ?? null,
   skipStageIds: meta.skipStageIds ?? null,
   composedGrid: meta.composedGrid ?? null,
   // The stock scope a composed grid runs on, so a reopened draft resolves the
@@ -1454,10 +1680,14 @@ const mapIntent = (meta) => ({
   // unpinned, 2.3.3, 2.8.2 and 2.9.0 intent falls in that case, and their DTOs
   // stay byte-identical to what a deployed client already parses.
   ...(meta.aidlcSettings ? { aidlcSettings: meta.aidlcSettings } : {}),
+  // Conversation language for agent prose (#784). OMITTED, not nulled, for an
+  // intent that has none, so existing DTOs stay byte-identical.
+  ...(meta.conversationLanguage ? { conversationLanguage: meta.conversationLanguage } : {}),
   source: meta.source ?? null,
   planWarnings: meta.planWarnings ?? null,
-  attachments: Array.isArray(meta.attachments) ? meta.attachments : [],
+  attachments: executionAttachments(meta),
   attachmentRevision: Number(meta.attachmentRevision ?? 0),
+  gateAttachmentsSupported: supportsGateAttachments(meta),
   createdAt: meta.startedAt ?? null,
   updatedAt: meta.updatedAt ?? null,
   completedAt: meta.completedAt ?? null,
@@ -1558,14 +1788,22 @@ const exportSnapshotToken = (projection) =>
  * use would be reported as a blocker for an export that is perfectly fine, and a
  * genuine overlay pin would be missed whenever the live `default` row was since
  * deleted.
+ *
+ * `releaseBlocksByType` maps each type (STAGE included) to the release's own
+ * blocks by id, so a user block can be compared with the block it shadows. It
+ * is null for an unpinned intent: the live SYSTEM rows are reseedable and are
+ * not evidence of what the exported distribution contains.
  */
 const loadClassificationBlocks = async (meta, types) => {
   if (!meta?.methodologyRelease) {
-    return Object.fromEntries(
-      await Promise.all(
-        types.map(async (type) => [type, await listMergedBlocks(ddb, BLOCKS_TABLE(), type)]),
+    return {
+      blocksByType: Object.fromEntries(
+        await Promise.all(
+          types.map(async (type) => [type, await listMergedBlocks(ddb, BLOCKS_TABLE(), type)]),
+        ),
       ),
-    );
+      releaseBlocksByType: null,
+    };
   }
   const closure = await loadReleaseClosure({
     s3,
@@ -1575,7 +1813,7 @@ const loadClassificationBlocks = async (meta, types) => {
     tableName: BLOCKS_TABLE(),
   });
   const overlay = meta.methodologyPins ?? {};
-  return Object.fromEntries(
+  const blocksByType = Object.fromEntries(
     await Promise.all(
       types.map(async (type) => {
         const pins = Object.entries(overlay[type] ?? {}).filter(
@@ -1595,7 +1833,7 @@ const loadClassificationBlocks = async (meta, types) => {
             // A pinned overlay row that has since been deleted is still
             // user-edited methodology as far as export compatibility goes, so it
             // must be reported rather than dropped.
-            return Item ?? { blockId, id: blockId, tenantId: pin.tenantId };
+            return Item ?? { blockId, id: blockId, tenantId: pin.tenantId, missing: true };
           }),
         );
         const byId = new Map(
@@ -1606,9 +1844,55 @@ const loadClassificationBlocks = async (meta, types) => {
       }),
     ),
   );
+  const releaseBlocksByType = Object.fromEntries(
+    [...new Set([...types, 'STAGE'])].map((type) => [
+      type,
+      new Map(
+        (closure.blocksByType?.[type] ?? []).map((block) => [block.blockId ?? block.id, block]),
+      ),
+    ]),
+  );
+  return { blocksByType, releaseBlocksByType };
 };
 
-const findNativeIncompatibleBlocks = async (plan, meta = null) => {
+// The pinned row of a user-tenant stage a plan resolved, or a placeholder that
+// never matches its release block when the row is gone or unversioned. The
+// tenant is the placement's and the version is that of the stage block the plan
+// resolved (`stageVersion`), so this reads the exact row the intent ran.
+const loadPlanStageBlock = async (stage) => {
+  const placeholder = {
+    blockId: stage.stageId,
+    id: stage.stageId,
+    tenantId: stage.stageTenant,
+    missing: true,
+  };
+  if (stage.stageVersion == null) return placeholder;
+  const { Item } = await ddb.send(
+    new GetCommand({
+      TableName: BLOCKS_TABLE(),
+      Key: {
+        pk: blockPk(stage.stageTenant, 'STAGE', stage.stageId),
+        sk: versionSk(Number(stage.stageVersion)),
+      },
+    }),
+  );
+  return Item ?? placeholder;
+};
+
+const blockKey = (block) => block.blockId ?? block.id;
+const isUserBlock = (block) => block.tenantId !== SYSTEM_TENANT;
+
+/**
+ * Classifies the user-tenant blocks of a resolved plan for native export.
+ *
+ * `incompatibleBlocks` is user-edited methodology the exported distribution
+ * cannot reproduce. A user block that shadows a block of the intent's pinned
+ * release with the same content is not edited (native-export-blocks.js); when
+ * only its name differs it is listed in `renamedBlocks`, because the workspace
+ * carries the release's name. An unpinned intent has no release to compare
+ * with, so every user-tenant block it uses stays incompatible.
+ */
+const classifyNativeExportBlocks = async (plan, meta = null) => {
   const agentIds = new Set();
   const sensorIds = new Set();
   const ruleIds = new Set();
@@ -1626,37 +1910,53 @@ const findNativeIncompatibleBlocks = async (plan, meta = null) => {
     }
   }
   const {
-    AGENT: agents,
-    SENSOR: sensors,
-    RULE: rules,
-    KNOWLEDGE: knowledge,
+    blocksByType: { AGENT: agents, SENSOR: sensors, RULE: rules, KNOWLEDGE: knowledge },
+    releaseBlocksByType,
   } = await loadClassificationBlocks(meta, ['AGENT', 'SENSOR', 'RULE', 'KNOWLEDGE']);
-  const custom = [
-    ...plan.stages
-      .filter((stage) => stage.stageTenant && stage.stageTenant !== SYSTEM_TENANT)
-      .map((stage) => `STAGE:${stage.stageId}`),
+  const userStages = [
+    ...new Map(
+      plan.stages
+        .filter((stage) => stage.stageTenant && stage.stageTenant !== SYSTEM_TENANT)
+        .map((stage) => [stage.stageId, stage]),
+    ).values(),
+  ];
+  const stageBlocks = await Promise.all(
+    userStages.map((stage) =>
+      releaseBlocksByType
+        ? loadPlanStageBlock(stage)
+        : { blockId: stage.stageId, id: stage.stageId, tenantId: stage.stageTenant },
+    ),
+  );
+  const candidates = [
+    ...stageBlocks.map((block) => ['STAGE', block]),
     ...agents
-      .filter(
-        (block) => block.tenantId !== SYSTEM_TENANT && agentIds.has(block.id ?? block.blockId),
-      )
-      .map((block) => `AGENT:${block.id ?? block.blockId}`),
+      .filter((block) => isUserBlock(block) && agentIds.has(blockKey(block)))
+      .map((block) => ['AGENT', block]),
     ...sensors
-      .filter(
-        (block) => block.tenantId !== SYSTEM_TENANT && sensorIds.has(block.id ?? block.blockId),
-      )
-      .map((block) => `SENSOR:${block.id ?? block.blockId}`),
+      .filter((block) => isUserBlock(block) && sensorIds.has(blockKey(block)))
+      .map((block) => ['SENSOR', block]),
     ...rules
-      .filter((block) => block.tenantId !== SYSTEM_TENANT && ruleIds.has(block.id ?? block.blockId))
-      .map((block) => `RULE:${block.id ?? block.blockId}`),
+      .filter((block) => isUserBlock(block) && ruleIds.has(blockKey(block)))
+      .map((block) => ['RULE', block]),
     ...knowledge
       .filter(
         (block) =>
-          block.tenantId !== SYSTEM_TENANT &&
-          (block.agentRef === 'shared' || agentIds.has(block.agentRef)),
+          isUserBlock(block) && (block.agentRef === 'shared' || agentIds.has(block.agentRef)),
       )
-      .map((block) => `KNOWLEDGE:${block.id ?? block.blockId}`),
+      .map((block) => ['KNOWLEDGE', block]),
   ];
-  return [...new Set(custom)].toSorted();
+  const incompatibleBlocks = new Set();
+  const renamedBlocks = new Set();
+  for (const [type, block] of candidates) {
+    const label = `${type}:${blockKey(block)}`;
+    const releaseBlock = releaseBlocksByType?.[type]?.get(blockKey(block));
+    if (!sameMethodologyContent(block, releaseBlock)) incompatibleBlocks.add(label);
+    else if (renamedFromRelease(block, releaseBlock)) renamedBlocks.add(label);
+  }
+  return {
+    incompatibleBlocks: [...incompatibleBlocks].toSorted(),
+    renamedBlocks: [...renamedBlocks].toSorted(),
+  };
 };
 
 const hasNonSystemMethodologyPins = (methodologyPins) =>
@@ -1707,6 +2007,160 @@ const intentMethodology = createIntentMethodologyLoader({
   s3,
   bucket: ARTIFACTS_BUCKET,
 });
+
+const enforceStageRoles = async (projectId) =>
+  (await readSpaceStageRoleEnforcement(ddb, projectId)).enforceStageRoles;
+
+const stageForbidden = () =>
+  Object.assign(new Error('You do not have permission for this stage.'), {
+    code: 'STAGE_PERMISSION_DENIED',
+  });
+
+const requireStageIds = async (event, meta, stageIds) => {
+  if (
+    !(await mayActOnStages({
+      ddb,
+      s3,
+      meta,
+      stageIds,
+      userId: getResponder(event).sub,
+      action: 'decide',
+    }))
+  )
+    throw stageForbidden();
+};
+
+const requireStageDecision = async (event, meta, intentId, stageInstances) => {
+  const stages = await Promise.all(
+    [...new Set(stageInstances)].map((id) =>
+      id ? store.getStage(intentId, id, { consistentRead: true }) : null,
+    ),
+  );
+  await requireStageIds(
+    event,
+    meta,
+    stages.map((stage) => stage?.stageId),
+  );
+};
+
+const requireArtifactStageDecision = async (event, meta, intentId, artifact) => {
+  if (await enforceStageRoles(meta.projectId))
+    await requireStageDecision(event, meta, intentId, [artifact.stageInstanceId]);
+};
+
+const mayActOnGate = async ({ meta, intentId, gate, userId, role, action }) => {
+  if (!spacePermissions(role).write) return false;
+  if (!(await enforceStageRoles(meta.projectId))) return true;
+  let stageIds;
+  if (isSectionGate(gate)) {
+    const roleAccess = sectionGateRoleAccess(role);
+    if (roleAccess !== undefined) return roleAccess;
+    const plan = await intentMethodology.loadPlan(meta);
+    if (!plan.valid) return false;
+    const unitPlan = await store.getUnitPlan(intentId, { consistentRead: true });
+    stageIds = sectionGateStageIds(gate, plan.plan.stages, unitPlan);
+  } else {
+    const stage =
+      gate.stageInstanceId &&
+      (await store.getStage(intentId, gate.stageInstanceId, { consistentRead: true }));
+    stageIds = [stage?.stageId];
+  }
+  return mayActOnStages({ ddb, s3, meta, stageIds, userId, action, membershipRole: role });
+};
+
+// A restart (rewind, recompose) retires the parked run: it supersedes every
+// pending gate and discards the work in flight, besides resetting the stages it
+// names. With stage roles enforced the caller must therefore be allowed to
+// decide every stage it destroys, not only the stage it names: the stages
+// being reset or reshaped (`stageIds`), the stages the run is executing or
+// parked on, and the stage behind each pending gate. Records are read
+// consistently so a gate raised a moment ago is not missed. When none of
+// these names a stage, `fallbackStageIds` (resolved lazily) is checked
+// instead, so the caller still needs a decision on some stage.
+const requireRestartStageDecisions = async ({
+  event,
+  meta,
+  intentId,
+  role,
+  stageIds = [],
+  fallbackStageIds,
+  gatesOnly = false,
+}) => {
+  const records = await store.getExecutionRecords(intentId, {
+    includeOutputs: false,
+    consistentRead: true,
+  });
+  if (!gatesOnly) {
+    const live = (records.stages ?? [])
+      .filter((row) => ['RUNNING', 'WAITING_FOR_HUMAN'].includes(row.state))
+      .map((row) => row.stageId);
+    let ids = [...new Set([...stageIds, ...live, meta.currentStage])].filter(Boolean);
+    if (!ids.length && fallbackStageIds) ids = (await fallbackStageIds()).filter(Boolean);
+    await requireStageIds(event, meta, ids);
+  }
+  const userId = getResponder(event).sub;
+  for (const gate of records.humanTasks ?? []) {
+    if (gate.status !== 'pending') continue;
+    if (!(await mayActOnGate({ meta, intentId, gate, userId, role, action: 'decide' })))
+      throw stageForbidden();
+  }
+};
+
+// Internal Yjs invocation: the service supplies the verified subject, token scope and room name.
+const stageDocumentPermissions = async (g, { sub, scope, docName }) => {
+  const denied = { read: false, write: false, manage: false };
+  const doc = parseStageDocument(docName);
+  if (!doc?.target || scope !== `intent:${doc.intentId}` || !sub) return denied;
+  const { kind, intentId, target } = doc;
+  const meta = await store.getExecution(intentId, { consistentRead: true });
+  if (!meta) return denied;
+  const role = await fetchMembershipRole(g, meta.projectId, sub);
+  const permissions = spacePermissions(role);
+  if (!permissions.read) return denied;
+  const access = { ...permissions, spaceId: meta.projectId, write: false };
+  let stageInstance;
+  if (kind === 'artifact') {
+    const epochMatch = /^(.+)-epoch-(legacy|[\da-f-]{36})$/i.exec(target);
+    if (!epochMatch) return denied;
+    const [, artifactId, epoch] = epochMatch;
+    const artifact = await fetchArtifactRow(g, intentId, artifactId);
+    if (
+      !artifact ||
+      artifact.id !== artifactId ||
+      (artifact.collaborationEpoch ?? 'legacy') !== epoch
+    )
+      return denied;
+    if (
+      artifact.supersededAt ||
+      editBlockReason({ meta, quorumEdits: await store.listQuorumEdits(intentId) })
+    )
+      return access;
+    stageInstance = artifact.stageInstanceId;
+  } else {
+    const gate = await store.getHumanTask(intentId, target, { consistentRead: true });
+    if (!gate) return denied;
+    if (gate.status !== 'pending') return access;
+    access.write =
+      permissions.write &&
+      (await mayActOnGate({ meta, intentId, gate, userId: sub, role, action: 'edit' }));
+    return access;
+  }
+  if (!permissions.write) return access;
+  if (!(await enforceStageRoles(meta.projectId))) return { ...access, write: true };
+  const stage = stageInstance
+    ? await store.getStage(intentId, stageInstance, { consistentRead: true })
+    : null;
+  access.write = await mayActOnStages({
+    ddb,
+    s3,
+    meta,
+    stageIds: [stage?.stageId],
+    userId: sub,
+    action: 'decide',
+    membershipRole: role,
+  });
+  return access;
+};
 
 const methodologyRefsMatch = (planResult, expectedRef) => {
   const refs = planResult?.methodologySourceRefs ?? [];
@@ -1806,6 +2260,23 @@ const authorize = async (g, projectId, sub, response) => {
   return { role };
 };
 
+const authorizeUnitFeedback = async (event, meta, sectionIndex, unitSlug, response) => {
+  if (!(await enforceStageRoles(meta.projectId))) return;
+  const plan = await intentMethodology.loadPlan(meta);
+  if (!plan.valid) return response(409, { error: 'The pinned workflow plan is unavailable' });
+  const namespace = plan.plan.namespace ?? `${meta.workflowId}@${meta.workflowVersion}`;
+  // The unit addresses comments in its last successfully completed stage.
+  for (const stage of plan.plan.stages.toReversed()) {
+    if (stage.parallelSection !== sectionIndex) continue;
+    const id = planStageInstanceId(namespace, stage.stageId, unitSlug, sectionIndex);
+    const row = await store.getStage(meta.executionId, id, { consistentRead: true });
+    if (row?.state !== 'SUCCEEDED') continue;
+    await requireStageIds(event, meta, [stage.stageId]);
+    return;
+  }
+  return response(409, { error: 'No completed stage can address this feedback' });
+};
+
 // Authenticated unit-review selection. Provider comments are data only:
 // no webhook/comment can launch an agent. GET refreshes selectable
 // comments; POST persists a replay-safe batch that the durable lane claims.
@@ -1854,6 +2325,10 @@ const handleUnitReviewFeedback = async ({
   );
   if (prs.length === 0) {
     return response(409, { error: 'The unit lane has no review pull requests' });
+  }
+  if (httpMethod === 'POST') {
+    const denied = await authorizeUnitFeedback(event, meta, sectionIndex, unitSlug, response);
+    if (denied) return denied;
   }
   const fetched = [];
   for (const pr of prs) {
@@ -2053,10 +2528,14 @@ const handleExportIntent = async ({ event, body, projectId, intentId, g, respons
       errors: planResult.errors ?? [],
     });
   }
-  const incompatibleBlocks = await findNativeIncompatibleBlocks(planResult.plan, meta);
+  const { incompatibleBlocks, renamedBlocks } = await classifyNativeExportBlocks(
+    planResult.plan,
+    meta,
+  );
   if (incompatibleBlocks.length > 0) {
     return response(409, {
       error: 'The workflow uses edited methodology blocks that cannot yet be exported',
+      code: 'export_edited_blocks',
       incompatibleBlocks,
     });
   }
@@ -2119,18 +2598,37 @@ const handleExportIntent = async ({ event, body, projectId, intentId, g, respons
     };
     const projection = buildProjection(records, artifactRows, customRules);
     const initialSnapshotToken = checkpoint ? null : exportSnapshotToken(projection);
-    const legacyRefWarning = meta.aidlcRepoRef
-      ? []
-      : [
-          'This legacy intent did not pin a native upstream ref; the current deployment ref was used.',
-        ];
-    const upstreamRef = meta.aidlcRepoRef || (await resolveAidlcRepoRef(AIDLC_REPO_REF()));
+    const exportSource = await resolveNativeExportSource({
+      meta,
+      harness,
+      deploymentRef: () => resolveAidlcRepoRef(AIDLC_REPO_REF()),
+      readManifest: (args) => readReleaseManifest({ s3, bucket: ARTIFACTS_BUCKET(), ...args }),
+      loadReleaseDistribution: (args) =>
+        loadReleaseDistribution({ s3, bucket: ARTIFACTS_BUCKET(), ...args }),
+    });
+    if (!exportSource) {
+      return response(409, {
+        error:
+          'This intent runs a custom AI-DLC release that ships no distribution for this harness and whose base AI-DLC version is unknown, so it cannot be exported',
+        code: 'export_custom_release_base_unknown',
+      });
+    }
     const exported = await createNativeExport({
       s3,
       bucket: ARTIFACTS_BUCKET(),
-      upstreamRef,
+      upstreamRef: exportSource.upstreamRef,
       harness,
-      warnings: legacyRefWarning,
+      warnings: [
+        ...exportSource.warnings,
+        ...(renamedBlocks.length
+          ? [
+              `These library blocks match the AI-DLC release except for their names, so the workspace uses the release names: ${renamedBlocks.join(', ')}.`,
+            ]
+          : []),
+      ],
+      omitStagesNotInDistribution: exportSource.omitStagesNotInDistribution,
+      preloadedDistribution: exportSource.preloadedDistribution,
+      frontmatterProfile: exportSource.frontmatterProfile,
       projection,
       sourceCheckpoint: checkpoint
         ? {
@@ -2222,6 +2720,7 @@ const handleExportIntent = async ({ event, body, projectId, intentId, g, respons
     if (String(error.message ?? '').startsWith('native-export:')) {
       return response(409, {
         error: 'This workflow snapshot is not compatible with native AI-DLC export',
+        code: 'export_snapshot_incompatible',
         detail: error.message,
       });
     }
@@ -2396,6 +2895,7 @@ const handleArtifactContentUpdate = async ({
       code: 'artifact_replaced',
     });
   }
+  await requireArtifactStageDecision(event, records.meta, intentId, artifact);
   const htmlRefusal = htmlArtifactRefusal(artifact.artifactType, data.content);
   if (htmlRefusal) return response(400, { error: htmlRefusal, code: 'html_not_allowed' });
   if (
@@ -2497,12 +2997,17 @@ const handleArtifactContentUpdate = async ({
   // content is already saved; a failed derive is picked up by the next
   // stage-exit derive or the admin backfill.
   let derived = false;
+  let deriveGrantRetirement = 'retired';
   if (
     runtimeTargetInput(records.meta, AGENTCORE_RUNTIME_ARN()).agentRuntimeArn &&
     artifact.artifactType
   ) {
+    // The edit is already saved; the derive's grant is retired once it
+    // returns. A failed retirement that is recorded on META only logs (the
+    // response stands); one that cannot even be recorded answers 503.
+    let deriveGrant = null;
     try {
-      const agentCredentialGrant = await issueInvocationAgentCredentialGrant({
+      const { agentCredentialGrant, agentSandbox } = await prepareInvocationAgentAuth({
         purpose: 'execution',
         projectId,
         executionId: intentId,
@@ -2510,6 +3015,7 @@ const handleArtifactContentUpdate = async ({
         agentCli: records.meta.agentCli,
         runtimeCapabilities: records.meta.environment,
       });
+      deriveGrant = await issueSyncGatewayGrant('derive-artifacts', { projectId, intentId });
       const res = await agentcore.send(
         new InvokeAgentRuntimeCommand({
           ...runtimeTargetInput(records.meta, AGENTCORE_RUNTIME_ARN()),
@@ -2523,11 +3029,13 @@ const handleArtifactContentUpdate = async ({
               intentId,
               executionId: intentId,
               artifactTypes: [artifact.artifactType],
+              agentSandbox,
               enrichment: records.meta.deriveEnrichment === 'llm' ? 'llm' : 'off',
               ...(records.meta.agentCli ? { requestedCli: records.meta.agentCli } : {}),
               ...(records.meta.cliModels ? { cliModels: records.meta.cliModels } : {}),
               ...(records.meta.tierModels ? { tierModels: records.meta.tierModels } : {}),
               ...(agentCredentialGrant ? { agentCredentialGrant } : {}),
+              ...deriveGrant.fields,
             }),
           ),
         }),
@@ -2536,8 +3044,11 @@ const handleArtifactContentUpdate = async ({
       derived = text ? JSON.parse(text).ok !== false : false;
     } catch (err) {
       logger.error('[artifact-edit] derive dispatch failed', err);
+    } finally {
+      if (deriveGrant) deriveGrantRetirement = await deriveGrant.retire();
     }
   }
+  if (deriveGrantRetirement === 'unrecorded') return grantRetirementUnrecorded(response);
   return response(200, {
     artifactId: canonicalArtifactId,
     editedAt: edit.editedAt,
@@ -2568,6 +3079,7 @@ const handleArtifactVerify = async ({
   }
   const artifact = await fetchArtifactRow(g, intentId, artifactId);
   if (!artifact) return response(404, { error: 'Artifact not found' });
+  await requireArtifactStageDecision(event, meta, intentId, artifact);
   const responder = getResponder(event);
   const result = await verifyArtifact({
     g,
@@ -2638,6 +3150,7 @@ const handleArtifactQuorumEdit = async ({
   if (artifact.supersededAt) {
     return response(409, { error: 'Artifact is superseded — edit its replacement instead' });
   }
+  await requireArtifactStageDecision(event, records.meta, intentId, artifact);
   if (!ORCHESTRATOR_FN()) {
     return response(500, { error: 'V2_ORCHESTRATOR_FUNCTION not configured' });
   }
@@ -2697,7 +3210,15 @@ const handleArtifactQuorumEdit = async ({
 // artifacts. CAS on AWAITING_APPROVAL (a double decision loses), then the
 // suspended durable callback is completed — the same resume-by-callback
 // pattern as gate answers.
-const handleQuorumEditDecision = async ({ event, body, projectId, intentId, editId, response }) => {
+const handleQuorumEditDecision = async ({
+  event,
+  body,
+  projectId,
+  intentId,
+  editId,
+  g,
+  response,
+}) => {
   const data = body ? JSON.parse(body) : {};
   const decision =
     data.decision === 'approve' ? 'approve' : data.decision === 'reject' ? 'reject' : null;
@@ -2724,6 +3245,20 @@ const handleQuorumEditDecision = async ({ event, body, projectId, intentId, edit
         ? data.approvedArtifactIds.filter((id) => planIdSet.has(id))
         : planIds
       : [];
+  if (await enforceStageRoles(projectId)) {
+    const entries = await readIntentArtifactEntries(g, intentId);
+    const targets = [...new Set([edit.artifactId, ...approvedArtifactIds])].map((id) =>
+      artifactRowFromEntries(entries, intentId, id),
+    );
+    if (targets.some((artifact) => !artifact))
+      return response(404, { error: 'A Quorum document was not found in this intent' });
+    await requireStageDecision(
+      event,
+      meta,
+      intentId,
+      targets.map((artifact) => artifact?.stageInstanceId),
+    );
+  }
   const updated = await store.updateQuorumEdit({
     executionId: intentId,
     editId,
@@ -2767,11 +3302,20 @@ const handleQuorumEditDecision = async ({ event, body, projectId, intentId, edit
 };
 
 // POST /projects/{projectId}/intents/{intentId}/gates/{humanTaskId}/answer
-const handleGateAnswer = async ({ event, body, projectId, intentId, humanTaskId, g, response }) => {
+const handleGateAnswer = async ({
+  event,
+  body,
+  projectId,
+  intentId,
+  humanTaskId,
+  g,
+  role,
+  response,
+}) => {
   const data = body ? JSON.parse(body) : {};
-  const gate = await store.getHumanTask(intentId, humanTaskId);
+  const gate = await store.getHumanTask(intentId, humanTaskId, { consistentRead: true });
   if (!gate) return response(404, { error: 'Gate not found' });
-  const meta = await store.getExecution(intentId);
+  const meta = await store.getExecution(intentId, { consistentRead: true });
   if (!meta || meta.projectId !== projectId) {
     return response(404, { error: 'Intent not found' });
   }
@@ -2854,6 +3398,48 @@ const handleGateAnswer = async ({ event, body, projectId, intentId, humanTaskId,
     }
     data.answer = { ...data.answer, reason };
   }
+  const grantsSectionAutonomy =
+    isSectionGate(gate) &&
+    gate.kind === 'approval' &&
+    Array.isArray(gate.options) &&
+    gate.options.includes('autonomous') &&
+    parseChoice(data.answer, CONSTRUCTION_AUTONOMY_MODES) === 'autonomous';
+  // Use the choice Collab actually applies. A secondary answer field must not
+  // turn an ordinary stage decision into an Owner-only workflow option.
+  const appliedChoice = offered && parseChoice(data.answer, offered);
+  const ownerDecision =
+    grantsSectionAutonomy ||
+    appliedChoice === 'override-and-approve' ||
+    appliedChoice === GRANT_AUTONOMY_OPTION;
+  const steeringMessage = typeof data.steering === 'string' ? data.steering.trim() : '';
+  if (
+    overrideChosen &&
+    (!Array.isArray(gate.options) || !gate.options.includes('override-and-approve'))
+  )
+    return response(400, { error: 'This gate did not offer that option' });
+  if (ownerDecision && role !== 'owner') throw stageForbidden();
+  // Recovery: any writer may choose plain Retry on the engine's failed-unit
+  // questions (section halt, unit lane retry). Every other choice keeps its
+  // decision permission.
+  const recoveryRetry =
+    !steeringMessage &&
+    gate.humanTaskId?.startsWith('eg-') &&
+    Array.isArray(gate.options) &&
+    gate.options.includes('retry') &&
+    parseChoice(data.answer, gate.options) === 'retry';
+  if ((!ownerDecision || steeringMessage) && !recoveryRetry) {
+    if (
+      !(await mayActOnGate({
+        meta,
+        intentId,
+        gate,
+        userId: getResponder(event).sub,
+        role,
+        action: 'decide',
+      }))
+    )
+      throw stageForbidden();
+  }
   // A live Quorum edit is mutating this intent's artifacts; answering the
   // gate would resume the parked stage RIGHT INTO those writes. The run is
   // already parked — waiting for the edit to finish costs nothing (mirror
@@ -2872,7 +3458,28 @@ const handleGateAnswer = async ({ event, body, projectId, intentId, humanTaskId,
   // than one pending gate; answer the one addressed by the URL, never blindly
   // META.pendingHumanTaskId.
   const responder = getResponder(event);
-  const steeringMessage = typeof data.steering === 'string' ? data.steering.trim() : '';
+  let files;
+  try {
+    files = resolveGateAttachments(meta, humanTaskId, data.attachmentIds);
+  } catch (error) {
+    return response(error.statusCode, { error: error.message });
+  }
+  if (files.length && !supportsGateAttachments(meta)) {
+    return response(409, GATE_ATTACHMENTS_UNSUPPORTED);
+  }
+  let ifStageAttempt;
+  if (files.length && gate.stageInstanceId) {
+    const stage = await store.getStage(intentId, gate.stageInstanceId, { consistentRead: true });
+    if (!stage) return response(409, { error: 'The stage for this answer is no longer available' });
+    ifStageAttempt = Number(stage.attempt ?? 0);
+    files = files.map((file) => ({ ...file, stageAttempt: ifStageAttempt }));
+  }
+  const gateFiles = (meta.pendingGateAttachments ?? []).filter(
+    (file) => file.humanTaskId === humanTaskId,
+  );
+  const leftoverFiles = gateFiles.filter(
+    (file) => !files.some((selected) => selected.attachmentId === file.attachmentId),
+  );
   const answerInput = {
     executionId: intentId,
     humanTaskId,
@@ -2880,10 +3487,33 @@ const handleGateAnswer = async ({ event, body, projectId, intentId, humanTaskId,
     answer: data.answer ?? null,
     answeredBy: responder.sub,
     answeredByName: responder.displayName,
+    ...(gateFiles.length
+      ? {
+          attachments: files,
+          attachmentUpdate: {
+            ifAttachmentRevision: Number(meta.attachmentRevision ?? 0),
+            answerAttachments: [
+              ...((await withCurrentAnswerAttachments(meta)).answerAttachments ?? []),
+              ...files,
+            ],
+            pendingGateAttachments: (meta.pendingGateAttachments ?? []).filter(
+              (file) => file.humanTaskId !== humanTaskId,
+            ),
+            pendingAttachmentDeletions: [...pendingAttachmentDeletions(meta), ...leftoverFiles],
+          },
+        }
+      : {}),
     ifOrchestratorRunId: gate.orchestratorRunId ?? null,
     ifStageCallbackId: gate.stageCallbackId ?? null,
+    ifStageAttempt,
     stageInstanceId: gate.stageInstanceId ?? null,
   };
+  const answerConflict = () =>
+    response(409, {
+      error: 'The intent was busy saving other changes. Send the answer again.',
+      code: 'gate_answer_conflict',
+      retryable: true,
+    });
   let answerResult;
   try {
     answerResult = steeringMessage
@@ -2903,14 +3533,14 @@ const handleGateAnswer = async ({ event, body, projectId, intentId, humanTaskId,
     // constantly. A conflict that outlasts the store's retries committed
     // nothing, so the same answer can simply be sent again.
     if (!isTransactionConflict(error)) throw error;
-    return response(409, {
-      error: 'The intent was busy saving other changes. Send the answer again.',
-      code: 'gate_answer_conflict',
-      retryable: true,
-    });
+    return answerConflict();
   }
   const answered = steeringMessage ? answerResult?.answered : answerResult;
   if (!answered) {
+    // The store returns null for any failed condition, including an attachment
+    // revision race. Only a fresh gate read can tell it from a competing answer.
+    const currentGate = await store.getHumanTask(intentId, humanTaskId, { consistentRead: true });
+    if (currentGate?.status === 'pending') return answerConflict();
     return response(409, { error: 'Gate already answered or not pending' });
   }
   // Optional course correction riding on the answer (docs/v2-steering.md):
@@ -3051,6 +3681,7 @@ const handleResumeIntent = async ({ event, projectId, intentId, response }) => {
         callbackId: gate.callbackId,
       }) ?? Promise.resolve()
     ).catch((markErr) => logger.error('Gate callback consumption marker write failed', markErr));
+  // Recovery: re-sending an already saved answer needs no decision permission.
   let resumed = 0;
   let retryable = null;
   for (const gate of owed) {
@@ -3132,7 +3763,16 @@ const handleResumeIntent = async ({ event, projectId, intentId, response }) => {
 // Correct an already-given answer (docs/v2-steering.md). The original answer
 // is immutable — the correction is a STEER row delivered at the next
 // deterministic injection point (gate resume or fresh stage start).
-const handleGateRevise = async ({ event, body, projectId, intentId, humanTaskId, g, response }) => {
+const handleGateRevise = async ({
+  event,
+  body,
+  projectId,
+  intentId,
+  humanTaskId,
+  role,
+  g,
+  response,
+}) => {
   const data = body ? JSON.parse(body) : {};
   const message = typeof data.message === 'string' ? data.message.trim() : '';
   if (!message) return response(400, { error: 'message is required' });
@@ -3148,6 +3788,17 @@ const handleGateRevise = async ({ event, body, projectId, intentId, humanTaskId,
   if (['SUCCEEDED', 'CANCELLED'].includes(meta.status)) {
     return response(409, { error: `Intent is ${meta.status}; nothing left to steer` });
   }
+  if (
+    !(await mayActOnGate({
+      meta,
+      intentId,
+      gate,
+      userId: getResponder(event).sub,
+      role,
+      action: 'decide',
+    }))
+  )
+    throw stageForbidden();
   const responder = getResponder(event);
   const steer = await store.createSteering({
     executionId: intentId,
@@ -3184,10 +3835,34 @@ const handleGateRevise = async ({ event, body, projectId, intentId, humanTaskId,
 // when the run's snapshotted stageSkipping is 'enabled', and the plan must
 // resolve with the overlay applied. FAILED/CREATED restarts never touch
 // the overlay (the prior run's plan holds).
-const handleStartIntent = async ({ event, body, projectId, intentId, sub, g, response }) => {
-  const meta = await store.getExecution(intentId);
+// A validation intent runs a release nobody else can select yet, so every route
+// that launches or relaunches its orchestrator (start, rewind, recompose,
+// repair) is a platform-admin action. Checked right after the intent is loaded,
+// before any side effect.
+const validationIntentDenied = (event, meta, response) => {
+  if (!meta?.methodologyReleaseTest) return null;
+  const denied = requirePlatformAdmin(event);
+  return denied ? response(denied.statusCode, { error: denied.error, code: denied.code }) : null;
+};
+
+// A human Abort fails the run on purpose; undoing it is a decision, not recovery.
+const explicitlyAborted = (meta) => meta?.failure?.code === 'section_aborted';
+
+const handleStartIntent = async ({ event, body, projectId, intentId, sub, g, response, role }) => {
+  const meta = await store.getExecution(intentId, { consistentRead: true });
   if (!meta || meta.projectId !== projectId) {
     return response(404, { error: 'Intent not found' });
+  }
+  const validationDenied = validationIntentDenied(event, meta, response);
+  if (validationDenied) return validationDenied;
+  // A native intent has no run loop yet, and the launch below would hand it to
+  // the platform's stage engine. Refused whatever the flag says, until the
+  // native orchestrator loop exists (docs/development/native-execution-plan.md).
+  if (isNativeExecution(meta)) {
+    return response(409, {
+      error: 'Starting a native intent is not available yet',
+      code: 'native_start_unavailable',
+    });
   }
   // Startable states: a fresh DRAFT, a FAILED run the user wants to retry, or
   // a CREATED run whose hand-off never reached a live orchestrator (stranded —
@@ -3277,6 +3952,15 @@ const handleStartIntent = async ({ event, body, projectId, intentId, sub, g, res
     }
     skipOverride = normalized; // null clears, array replaces
   }
+  // Recovery: any writer may restart a FAILED run, except one a human aborted.
+  if (
+    explicitlyAborted(meta) &&
+    meta.currentStage &&
+    role !== 'owner' &&
+    (await enforceStageRoles(projectId))
+  ) {
+    await requireStageIds(event, meta, [meta.currentStage]);
+  }
   if (skipOverride !== undefined || gridOverride !== undefined) {
     const effectiveGrid = gridOverride !== undefined ? gridOverride : meta.composedGrid;
     // The grid absorbs redundant overlay skips (composed-grid.js) — the
@@ -3287,17 +3971,17 @@ const handleStartIntent = async ({ event, body, projectId, intentId, sub, g, res
       effectiveGrid,
     );
     if (effectiveGrid) skipOverride = effectiveSkips;
-    const planCheck = await intentMethodology.loadPlan(meta, {
+    const startPlan = await intentMethodology.loadPlan(meta, {
       skipStageIds: effectiveSkips ?? null,
       composedGrid: effectiveGrid ?? null,
     });
-    if (!planCheck.valid) {
+    if (!startPlan.valid) {
       return response(400, {
         error:
           gridOverride !== undefined
             ? `The composed stage grid is not runnable for workflow "${meta.workflowId}"`
             : `The requested stage skips are not runnable for workflow "${meta.workflowId}"`,
-        errors: planCheck.errors ?? [],
+        errors: startPlan.errors ?? [],
       });
     }
   }
@@ -3313,11 +3997,19 @@ const handleStartIntent = async ({ event, body, projectId, intentId, sub, g, res
       : meta.agentSandbox;
   if (agentSandbox?.enabled) {
     try {
-      await qualifyAgentAuthRuntime(meta.environment, { requireSandbox: true });
+      await qualifyAgentAuthRuntime(meta.environment, {
+        requireSandbox: true,
+        sandbox: agentSandbox,
+      });
     } catch (error) {
       return response(409, { error: error.message, code: error.code });
     }
   }
+  // A FAILED run may have ended on a grant it could not retire (recorded on
+  // META before it reported FAILED). The relaunch writes no execution-level
+  // retirement, so those jtis are retired first, or the start is refused.
+  const pendingRetirementRefused = await retirePendingGrantsOrRefuse(meta, response);
+  if (pendingRetirementRefused) return pendingRetirementRefused;
   // Flip <current> → CREATED (CAS on the observed status) so a double-start
   // can't launch two runs, then hand off to the orchestrator (init-ws + run the
   // plan). If the hand-off throws, roll back to the prior status — otherwise the
@@ -3327,35 +4019,44 @@ const handleStartIntent = async ({ event, body, projectId, intentId, sub, g, res
   const durableExecutionName = durableExecutionNameForIntent(intentId);
   let updated;
   try {
-    updated = await store.updateExecution({
-      executionId: intentId,
-      projectId,
-      status: 'CREATED',
-      fromStatus: priorStatus,
-      ifAttachmentRevision: Number(meta.attachmentRevision ?? 0),
-      startedAt: meta.startedAt,
-      durableExecutionName,
-      durableExecutionArn: null,
-      orchestratorStartedAt: null,
-      orchestratorExpiresAt: null,
-      // Clear any stale failure from a prior attempt as we re-enter the pipeline.
-      failureReason: null,
-      failure: null,
-      startedBy: starter.sub,
-      starterName: starter.displayName,
-      starterEmail: starter.email,
-      ...mcpLaunch.update,
-      ...(priorStatus === 'DRAFT'
-        ? {
-            agentCli: selectedAgentCli,
-            credentialBinding: selectedCredentialBinding,
-            agentSandbox,
-          }
-        : {}),
-      // Launch-time skip override (validated above; undefined = untouched).
-      ...(skipOverride !== undefined ? { skipStageIds: skipOverride } : {}),
-      ...(gridOverride !== undefined ? { composedGrid: gridOverride } : {}),
-    });
+    const launched = await relaunchWithoutPendingGrants(
+      intentId,
+      () =>
+        store.updateExecution({
+          executionId: intentId,
+          projectId,
+          status: 'CREATED',
+          fromStatus: priorStatus,
+          ifAttachmentRevision: Number(meta.attachmentRevision ?? 0),
+          ifNoPendingGrantRetirements: true,
+          repairRelaunch: null,
+          startedAt: meta.startedAt,
+          durableExecutionName,
+          durableExecutionArn: null,
+          orchestratorStartedAt: null,
+          orchestratorExpiresAt: null,
+          // Clear any stale failure from a prior attempt as we re-enter the pipeline.
+          failureReason: null,
+          failure: null,
+          startedBy: starter.sub,
+          starterName: starter.displayName,
+          starterEmail: starter.email,
+          ...mcpLaunch.update,
+          ...(priorStatus === 'DRAFT'
+            ? {
+                agentCli: selectedAgentCli,
+                credentialBinding: selectedCredentialBinding,
+                agentSandbox,
+              }
+            : {}),
+          // Launch-time skip override (validated above; undefined = untouched).
+          ...(skipOverride !== undefined ? { skipStageIds: skipOverride } : {}),
+          ...(gridOverride !== undefined ? { composedGrid: gridOverride } : {}),
+        }),
+      response,
+    );
+    if (launched.refused) return launched.refused;
+    updated = launched.updated;
   } catch (error) {
     if (error?.name === 'ConditionalCheckFailedException') {
       return response(409, { error: 'Intent changed while starting — refresh and retry' });
@@ -3402,7 +4103,7 @@ const handleStartIntent = async ({ event, body, projectId, intentId, sub, g, res
 // pending gate, wakes the suspended orchestrator with a cancel sentinel
 // (it sees the superseded gate and exits without touching META), then
 // flips META → CANCELLED.
-const handleCancelIntent = async ({ event, projectId, intentId, response }) => {
+const handleCancelIntent = async ({ event, projectId, intentId, response, role }) => {
   const meta = await store.getExecution(intentId);
   if (!meta || meta.projectId !== projectId) {
     return response(404, { error: 'Intent not found' });
@@ -3411,7 +4112,26 @@ const handleCancelIntent = async ({ event, projectId, intentId, response }) => {
   if (!CANCELLABLE.has(meta.status)) {
     return response(409, { error: `Intent is ${meta.status}, cannot cancel` });
   }
+  // Cancel supersedes every pending gate, like a restart: the same fence
+  // applies. A run that names no stage at all still needs a decision on its
+  // first non-automatic stage.
+  if (role !== 'owner' && (await enforceStageRoles(projectId)))
+    await requireRestartStageDecisions({
+      event,
+      meta,
+      intentId,
+      role,
+      fallbackStageIds: async () => [
+        (await intentMethodology.loadPlan(meta)).plan?.stages.find(
+          (stage) => !stage.permissions?.automatic,
+        )?.stageId,
+      ],
+    });
   const responder = getResponder(event);
+  const retirementRefused = await retireExecutionGrantsOrRefuse(intentId, 'cancelled', response, {
+    ifOrchestratorRunId: meta.orchestratorRunId ?? null,
+  });
+  if (retirementRefused) return retirementRefused;
   await retireParkedRun(intentId, `cancelled by ${responder.displayName || responder.sub}`);
   // The run is over — free the warm microVM now instead of waiting for the
   // idle reap (the persistent mount survives for a later rewind relaunch).
@@ -3420,29 +4140,57 @@ const handleCancelIntent = async ({ event, projectId, intentId, response }) => {
   // relaunches the intent gated. The grant's provenance keeps who gave it and
   // gains who withdrew it. An intent without a grant writes nothing extra.
   const revokesAutonomy = meta.constructionGateAutonomy === 'autonomous';
-  const updated = await store.updateExecution({
-    executionId: intentId,
-    projectId,
-    status: 'CANCELLED',
-    fromStatus: meta.status,
-    startedAt: meta.startedAt,
-    pendingHumanTaskId: null,
-    // A recorded answer whose callback failed is moot once the run ends.
-    resumeRequired: null,
-    completedAt: new Date().toISOString(),
-    ...(revokesAutonomy
-      ? {
-          constructionGateAutonomy: null,
-          constructionGateAutonomyGrant: {
-            ...meta.constructionGateAutonomyGrant,
-            revokedAt: new Date().toISOString(),
-            revokedBy: responder.sub,
-            revokedByName: responder.displayName || null,
-            revokedSource: 'cancel',
-          },
-        }
-      : {}),
-  });
+  const cancelFrom = (fromStatus, guard = {}) =>
+    store.updateExecution({
+      executionId: intentId,
+      projectId,
+      status: 'CANCELLED',
+      fromStatus,
+      ...guard,
+      repairRelaunch: null,
+      startedAt: meta.startedAt,
+      pendingHumanTaskId: null,
+      // A recorded answer whose callback failed is moot once the run ends.
+      resumeRequired: null,
+      completedAt: new Date().toISOString(),
+      ...(revokesAutonomy
+        ? {
+            constructionGateAutonomy: null,
+            constructionGateAutonomyGrant: {
+              ...meta.constructionGateAutonomyGrant,
+              revokedAt: new Date().toISOString(),
+              revokedBy: responder.sub,
+              revokedByName: responder.displayName || null,
+              revokedSource: 'cancel',
+            },
+          }
+        : {}),
+    });
+  let updated;
+  try {
+    updated = await cancelFrom(meta.status);
+  } catch (err) {
+    if (err?.name !== 'ConditionalCheckFailedException') throw err;
+    // Waking the parked orchestrator ends its durable execution, so the watchdog
+    // can repair the same run to FAILED between our read and this write. FAILED
+    // is itself cancellable; any other change (a relaunch, a resume) is a conflict.
+    const current = await store.getExecution(intentId, { consistentRead: true });
+    if (
+      current?.status !== 'FAILED' ||
+      current.status === meta.status ||
+      (current.orchestratorRunId ?? null) !== (meta.orchestratorRunId ?? null)
+    )
+      return response(409, { error: `Intent is ${current?.status}, cannot cancel` });
+    try {
+      updated = await cancelFrom(
+        'FAILED',
+        meta.orchestratorRunId ? { ifOrchestratorRunId: meta.orchestratorRunId } : {},
+      );
+    } catch (retryErr) {
+      if (retryErr?.name !== 'ConditionalCheckFailedException') throw retryErr;
+      return response(409, { error: 'Intent changed while cancelling; retry' });
+    }
+  }
   await store
     .appendEvent({
       executionId: intentId,
@@ -3451,9 +4199,30 @@ const handleCancelIntent = async ({ event, projectId, intentId, response }) => {
       summary: `Run cancelled by ${responder.displayName || 'a project member'}`,
     })
     .catch((err) => logger.error('Cancel event append failed', err));
+  await cleanUpUnusedIntentBranches({ ...meta, ...updated, executionId: intentId });
   return response(200, mapIntent(updated));
 };
-
+// A cancelled or repaired-to-FAILED run
+// deletes its branches from repositories it never changed. The orchestrator
+// does it, as for runs it ends itself, in its own invocation so a cancel or a
+// repair never waits for provider calls. Never throws.
+const cleanUpUnusedIntentBranches = async (meta) => {
+  if (!meta?.executionId) return;
+  try {
+    await invokeOrchestrator(
+      {
+        action: 'cleanup-branches',
+        projectId: meta.projectId,
+        intentId: meta.intentId ?? meta.executionId,
+        executionId: meta.executionId,
+        runId: meta.orchestratorRunId ?? null,
+      },
+      { durableExecutionName: `branches-${randomBytes(16).toString('hex')}` },
+    );
+  } catch (err) {
+    logger.error('Unused intent branch cleanup could not be requested', err);
+  }
+};
 // ── Composer (Adaptive Workflows) ────────────────────────────────────────
 // "LLM proposes, engine disposes": a compose request only ever produces a
 // COMPOSE row carrying a proposal + the plan resolver's authoritative
@@ -3517,13 +4286,60 @@ const handleTrackerAttachmentImport = async ({
   return response(200, await trackerAttachmentImporter.importOne(meta, sub, data.attachmentId));
 };
 
-const handleAttachmentUpload = async ({ body, projectId, intentId, sub, response }) => {
-  const meta = await store.getExecution(intentId);
+const pendingGateCheck = (intentId, humanTaskId) => ({
+  ConditionCheck: {
+    TableName: process.env.V2_PROCESS_TABLE,
+    Key: humanTaskKey(intentId, humanTaskId),
+    ConditionExpression: '#status = :pending',
+    ExpressionAttributeNames: { '#status': 'status' },
+    ExpressionAttributeValues: { ':pending': 'pending' },
+  },
+});
+
+const attachmentMutationAccess = async ({ meta, intentId, humanTaskId, sub, role, response }) => {
+  if (humanTaskId === undefined) {
+    if (meta.status !== 'DRAFT')
+      return { error: response(409, { error: 'Attachments can only be changed while DRAFT' }) };
+    return { gate: null };
+  }
+  const gate =
+    typeof humanTaskId === 'string'
+      ? await store.getHumanTask(intentId, humanTaskId, { consistentRead: true })
+      : null;
+  if (gate?.status !== 'pending')
+    return { error: response(409, { error: 'Gate is no longer pending' }) };
+  if (!(await mayActOnGate({ meta, intentId, gate, userId: sub, role, action: 'decide' })))
+    throw stageForbidden();
+  return { gate };
+};
+
+const handleAttachmentUpload = async ({
+  event,
+  body,
+  projectId,
+  intentId,
+  sub,
+  role,
+  response,
+}) => {
+  let meta = await store.getExecution(intentId, { consistentRead: true });
   if (!meta || meta.projectId !== projectId) return response(404, { error: 'Intent not found' });
-  if (meta.status !== 'DRAFT')
-    return response(409, { error: 'Attachments can only be changed while DRAFT' });
-  if (!ARTIFACTS_BUCKET()) return response(503, { error: 'Attachment uploads are not configured' });
   const data = body ? JSON.parse(body) : {};
+  const { gate, error: accessError } = await attachmentMutationAccess({
+    meta,
+    intentId,
+    humanTaskId: data.humanTaskId,
+    sub,
+    role,
+    response,
+  });
+  if (accessError) return accessError;
+  const questionIndexError = attachmentQuestionIndexError(gate, data.questionIndex);
+  if (questionIndexError) return response(400, { error: questionIndexError });
+  if (gate && !supportsGateAttachments(meta)) return response(409, GATE_ATTACHMENTS_UNSUPPORTED);
+  if (!ARTIFACTS_BUCKET()) return response(503, { error: 'Attachment uploads are not configured' });
+  meta = await attachmentCleanup.retryPendingDeletions(meta);
+  meta = await withCurrentAnswerAttachments(meta);
   const descriptors = Array.isArray(data.attachments) ? data.attachments : [];
   const current = Array.isArray(meta.attachments) ? meta.attachments : [];
   const pending = activePendingAttachments(meta);
@@ -3547,14 +4363,28 @@ const handleAttachmentUpload = async ({ body, projectId, intentId, sub, response
       s3Key: attachmentStagingKey(intentId, attachmentId, value.extension),
       expiresAt,
       uploadedBy: sub,
+      uploadedByName: getResponder(event).displayName,
+      ...(gate
+        ? {
+            humanTaskId: gate.humanTaskId,
+            orchestratorRunId: gate.orchestratorRunId ?? null,
+            questionIndex: data.questionIndex ?? null,
+          }
+        : {}),
     };
   });
   try {
     await store.updateExecution({
       executionId: intentId,
-      fromStatus: 'DRAFT',
+      ...(gate
+        ? {
+            ifOrchestratorRunId: gate.orchestratorRunId,
+            additionalWrites: [pendingGateCheck(intentId, gate.humanTaskId)],
+            answerAttachments: meta.answerAttachments ?? [],
+            pendingGateAttachments: meta.pendingGateAttachments ?? [],
+          }
+        : { fromStatus: 'DRAFT', attachments: current }),
       ifAttachmentRevision: Number(meta.attachmentRevision ?? 0),
-      attachments: current,
       pendingAttachmentUploads: [...pending, ...allocated],
     });
   } catch (error) {
@@ -3583,46 +4413,177 @@ const handleAttachmentUpload = async ({ body, projectId, intentId, sub, response
   return response(200, { uploads });
 };
 
-const handleListAttachments = async ({ projectId, intentId, response }) => {
-  let meta = await store.getExecution(intentId);
+const handleListAttachments = async ({ event, projectId, intentId, response }) => {
+  let meta = await store.getExecution(intentId, { consistentRead: true });
   if (!meta || meta.projectId !== projectId) return response(404, { error: 'Intent not found' });
   meta = await attachmentCleanup.retryPendingDeletions(meta);
+  const { humanTaskId, download } = event.queryStringParameters ?? {};
+  if (download) {
+    let file = [
+      ...executionAttachments(meta),
+      ...(meta.pendingGateAttachments ?? []).filter(
+        (entry) =>
+          entry.s3VersionId && Date.parse(entry.uploadedAt) + GATE_ATTACHMENT_TTL_MS > Date.now(),
+      ),
+    ].find((entry) => entry.attachmentId === download);
+    if (!file) {
+      // Superseded files leave META's active list but remain on their saved answer.
+      const { humanTasks } = await store.getApprovalGuidanceRecords(intentId);
+      file = humanTasks
+        .flatMap((task) => task.attachments ?? [])
+        .find((entry) => entry.attachmentId === download);
+    }
+    if (!file) return response(404, { error: 'Attachment not found' });
+    const preview =
+      event.queryStringParameters?.preview === 'true' &&
+      ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'].includes(file.mimeType);
+    // SVG is inert in an <img>, but direct navigation must download the document.
+    const inline = preview && file.mimeType !== 'image/svg+xml';
+    const filename = encodeURIComponent(file.filename).replace(
+      /['()*]/g,
+      (character) => `%${character.charCodeAt(0).toString(16)}`,
+    );
+    const url = await getSignedUrl(
+      s3,
+      new GetObjectCommand({
+        Bucket: ARTIFACTS_BUCKET(),
+        Key: file.s3Key,
+        VersionId: file.s3VersionId,
+        ResponseContentType: preview ? file.mimeType : 'application/octet-stream',
+        ResponseContentDisposition: `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${filename}`,
+        ResponseCacheControl: 'private, no-store',
+      }),
+      { expiresIn: ATTACHMENT_UPLOAD_TTL_SECONDS },
+    );
+    return response(200, { url });
+  }
+  if (humanTaskId)
+    return response(200, {
+      attachments: (meta.pendingGateAttachments ?? []).filter(
+        (file) => file.humanTaskId === humanTaskId,
+      ),
+      attachmentRevision: Number(meta.attachmentRevision ?? 0),
+    });
   return response(200, {
-    attachments: mapIntent(meta).attachments,
+    attachments: mapIntent(await withCurrentAnswerAttachments(meta)).attachments,
     attachmentRevision: Number(meta.attachmentRevision ?? 0),
   });
 };
 
-const handleDeleteAttachment = async ({ event, path, projectId, intentId, response }) => {
-  const meta = await store.getExecution(intentId);
+// Drops the upload reservation of a browser upload that failed, so it stops
+// counting against the limits and blocking Start until it expires. The
+// reservation took a revision the browser never saw, so this compares against
+// the stored revision. An upload that reached S3 anyway is not ingested, and
+// the staging lifecycle rule removes it. Returns null when there is none.
+const releaseAttachmentUpload = async (intentId, meta, attachmentId) => {
+  let current = meta;
+  for (let attempt = 0; attempt < ATTACHMENT_PROMOTION_CAS_ATTEMPTS; attempt += 1) {
+    const pending = Array.isArray(current.pendingAttachmentUploads)
+      ? current.pendingAttachmentUploads
+      : [];
+    if (!pending.some((entry) => entry.attachmentId === attachmentId)) return null;
+    try {
+      return await store.updateExecution({
+        executionId: intentId,
+        fromStatus: 'DRAFT',
+        ifAttachmentRevision: Number(current.attachmentRevision ?? 0),
+        attachments: Array.isArray(current.attachments) ? current.attachments : [],
+        pendingAttachmentUploads: pending.filter((entry) => entry.attachmentId !== attachmentId),
+      });
+    } catch (error) {
+      if (error?.name !== 'ConditionalCheckFailedException') throw error;
+      if (attempt + 1 === ATTACHMENT_PROMOTION_CAS_ATTEMPTS) throw error;
+      current = await store.getExecution(intentId);
+      if (!current || current.status !== 'DRAFT') return null;
+    }
+  }
+  return null;
+};
+
+const retryAttachmentDeletion = async (intentId, meta, attachmentId, humanTaskId, response) => {
+  const retry = pendingAttachmentDeletions(meta).find(
+    (entry) =>
+      entry.attachmentId === attachmentId && (!humanTaskId || entry.humanTaskId === humanTaskId),
+  );
+  if (!retry) {
+    const released = !humanTaskId && (await releaseAttachmentUpload(intentId, meta, attachmentId));
+    if (!released) return response(404, { error: 'Attachment not found' });
+    return response(200, {
+      attachments: mapIntent(released).attachments,
+      attachmentRevision: released.attachmentRevision,
+    });
+  }
+  const cleaned = await attachmentCleanup.retryPendingDeletions(meta);
+  return response(200, {
+    attachments: mapIntent(cleaned).attachments,
+    attachmentRevision: cleaned.attachmentRevision,
+  });
+};
+
+const handleDeleteAttachment = async ({
+  event,
+  path,
+  projectId,
+  intentId,
+  sub,
+  role,
+  response,
+}) => {
+  // Consistent read: the list below is written back whole.
+  const meta = await store.getExecution(intentId, { consistentRead: true });
   if (!meta || meta.projectId !== projectId) return response(404, { error: 'Intent not found' });
-  if (meta.status !== 'DRAFT')
-    return response(409, { error: 'Attachments can only be changed while DRAFT' });
+  const humanTaskId = event.queryStringParameters?.humanTaskId;
+  const { gate, error: accessError } = await attachmentMutationAccess({
+    meta,
+    intentId,
+    humanTaskId: humanTaskId || undefined,
+    sub,
+    role,
+    response,
+  });
+  if (accessError) return accessError;
   const attachmentId = path.split('/').at(-1);
   const attachmentRevision = Number(event.queryStringParameters?.attachmentRevision);
   if (!Number.isInteger(attachmentRevision) || attachmentRevision < 0) {
     return response(400, { error: 'attachmentRevision must be a non-negative integer' });
   }
-  const current = Array.isArray(meta.attachments) ? meta.attachments : [];
+  const current = humanTaskId ? (meta.pendingGateAttachments ?? []) : (meta.attachments ?? []);
+  if (
+    humanTaskId &&
+    current.some(
+      (entry) => entry.attachmentId === attachmentId && entry.humanTaskId !== humanTaskId,
+    )
+  ) {
+    return response(404, { error: 'Attachment not found on this gate' });
+  }
   const pending = activePendingAttachments(meta);
   const pendingDeletions = pendingAttachmentDeletions(meta);
   const attachment = current.find((entry) => entry.attachmentId === attachmentId);
-  if (!attachment) {
-    const retry = pendingDeletions.find((entry) => entry.attachmentId === attachmentId);
-    if (!retry) return response(404, { error: 'Attachment not found' });
-    const cleaned = await attachmentCleanup.retryPendingDeletions(meta);
-    return response(200, {
-      attachments: mapIntent(cleaned).attachments,
-      attachmentRevision: cleaned.attachmentRevision,
+  if (!attachment)
+    return retryAttachmentDeletion(intentId, meta, attachmentId, humanTaskId, response);
+  // Refuse a caller revision that differs from the one just read: a caller
+  // ahead of the read could match a removal that lands before the write and
+  // bring its file back.
+  const storedRevision = Number(meta.attachmentRevision ?? 0);
+  if (attachmentRevision !== storedRevision) {
+    return response(409, {
+      error: 'Attachments changed by another collaborator — refresh and retry',
     });
   }
   let updated;
   try {
     updated = await store.updateExecution({
       executionId: intentId,
-      fromStatus: 'DRAFT',
-      ifAttachmentRevision: attachmentRevision,
-      attachments: current.filter((entry) => entry.attachmentId !== attachmentId),
+      ...(humanTaskId
+        ? {
+            ifOrchestratorRunId: gate.orchestratorRunId,
+            additionalWrites: [pendingGateCheck(intentId, humanTaskId)],
+          }
+        : { fromStatus: 'DRAFT' }),
+      ifAttachmentRevision: storedRevision,
+      [humanTaskId ? 'pendingGateAttachments' : 'attachments']: current.filter(
+        (entry) => entry.attachmentId !== attachmentId,
+      ),
       pendingAttachmentUploads: pending,
       pendingAttachmentDeletions: [...pendingDeletions, attachment],
     });
@@ -3661,6 +4622,16 @@ const handleComposeIntent = async ({ event, body, projectId, intentId, sub, resp
   const meta = await store.getExecution(intentId);
   if (!meta || meta.projectId !== projectId) {
     return response(404, { error: 'Intent not found' });
+  }
+  // A native intent has no stage plan, and a proposal could not be applied to
+  // it: `scope` and `composedGrid` are refused on a native draft. Refused here,
+  // whatever the flag says, so that no mode of this route reaches the composer
+  // and spends a model call (docs/development/native-execution-plan.md).
+  if (isNativeExecution(meta)) {
+    return response(409, {
+      error: 'Composing a workflow is not supported for a native intent',
+      code: 'not_supported_for_native',
+    });
   }
   const data = body ? JSON.parse(body) : {};
   const reportKey = typeof data.reportKey === 'string' && data.reportKey ? data.reportKey : null;
@@ -3838,6 +4809,7 @@ const handleComposeIntent = async ({ event, body, projectId, intentId, sub, resp
   // rejects any proposal flipping it); `progressContext` grounds the
   // composer in the live state instead of letting it guess.
   let frozenGrid = null;
+  let requiredStageIds = null;
   let progressContext = null;
   if (mode === 'inflight') {
     const records = await store.getExecutionRecords(intentId, { includeOutputs: false });
@@ -3853,8 +4825,38 @@ const handleComposeIntent = async ({ event, body, projectId, intentId, sub, resp
       const ran = ['SUCCEEDED', 'RUNNING', 'WAITING_FOR_HUMAN', 'FAILED'].some((s) =>
         states.has(s),
       );
-      frozenGrid[stageId] = ran ? 'EXECUTE' : 'SKIP';
+      // Frozen = what POST /recompose refuses to change: a stage that ran, or
+      // one skipped earlier. A row that is only PENDING or QUEUED (a reset,
+      // a fan-out) has not happened yet and stays the composer's to flip.
+      if (ran) frozenGrid[stageId] = 'EXECUTE';
+      else if (states.has('SKIPPED')) frozenGrid[stageId] = 'SKIP';
       lines.push(`- ${stageId}: ${[...states].join('/')}`);
+    }
+    // With stage skipping off, POST /recompose refuses a grid that drops a
+    // required stage of the current plan (stageSkipBlockReason): pin those as
+    // EXECUTE too, so the composer is told and a proposal dropping one fails
+    // in the compose job (pinFrozenStages), not at Apply.
+    if (meta.stageSkipping !== 'enabled') {
+      const currentPlan = await intentMethodology.loadPlan(meta);
+      if (!currentPlan.valid || !currentPlan.plan) {
+        return response(409, {
+          error: 'Execution plan cannot be resolved',
+          errors: currentPlan.errors,
+        });
+      }
+      const pinned = currentPlan.plan.stages.filter(
+        (stage) => !frozenGrid[stage.stageId] && stageSkipBlockReason(stage) !== null,
+      );
+      if (pinned.length > 0) {
+        lines.push(
+          'Stage skipping is off for this intent: every stage marked "required" below must stay EXECUTE.',
+        );
+      }
+      if (pinned.length > 0) requiredStageIds = pinned.map((stage) => stage.stageId);
+      for (const stage of pinned) {
+        frozenGrid[stage.stageId] = 'EXECUTE';
+        lines.push(`- ${stage.stageId}: required, keep EXECUTE`);
+      }
     }
     progressContext = lines.length ? lines.join('\n') : '(no stage has run yet)';
   }
@@ -3869,8 +4871,19 @@ const handleComposeIntent = async ({ event, body, projectId, intentId, sub, resp
     instructions,
     reportKey,
   });
+  // The compose job runs in the background after the runtime accepts it, and
+  // nothing here learns when it ends: its grant lives no longer than the job
+  // can (COMPOSE_GRANT_TTL_SECONDS), or with the execution on a cancel,
+  // rewind, recompose, repair or delete. A dispatch that fails or is refused
+  // never started a job, so its grant is retired at once.
+  let composeGrant = null;
   try {
-    const agentCredentialGrant = await issueInvocationAgentCredentialGrant({
+    composeGrant = await issueSyncGatewayGrant(
+      'compose-plan-start',
+      { projectId, intentId },
+      { ttlSeconds: COMPOSE_GRANT_TTL_SECONDS },
+    );
+    const { agentCredentialGrant, agentSandbox } = await prepareInvocationAgentAuth({
       purpose: 'compose',
       projectId,
       executionId: intentId,
@@ -3904,12 +4917,14 @@ const handleComposeIntent = async ({ event, body, projectId, intentId, sub, resp
             workflowVersion: meta.workflowVersion,
             prompt: intentText,
             requestedCli,
+            agentSandbox,
             ...(credentialBinding ? { credentialBinding } : {}),
             ...(agentCredentialGrant ? { agentCredentialGrant } : {}),
             ...(instructions ? { instructions } : {}),
             ...(repoSignals ? { repoSignals } : {}),
             ...(reportExcerpt ? { reportExcerpt } : {}),
             ...(frozenGrid && Object.keys(frozenGrid).length ? { frozenGrid } : {}),
+            ...(requiredStageIds ? { requiredStageIds } : {}),
             ...(progressContext ? { progressContext } : {}),
             ...(meta.methodologyRelease ? { methodologyRelease: meta.methodologyRelease } : {}),
             // The settings this intent already runs with, and the scope
@@ -3921,6 +4936,7 @@ const handleComposeIntent = async ({ event, body, projectId, intentId, sub, resp
             ...(meta.methodologyRelease && meta.methodologyPins
               ? { methodologyPins: meta.methodologyPins }
               : {}),
+            ...composeGrant.fields,
           }),
         ),
       }),
@@ -3931,6 +4947,7 @@ const handleComposeIntent = async ({ event, body, projectId, intentId, sub, resp
       throw new Error(accepted.reason ?? 'compose dispatch refused');
     }
   } catch (err) {
+    await composeGrant?.retire();
     // The accept failed — terminalize the row so the UI never spins on a
     // compose no container is running.
     await store
@@ -3971,6 +4988,30 @@ const handleUpdateIntent = async ({ event, body, projectId, intentId, response }
     return response(404, { error: 'Intent not found' });
   }
   const data = body ? JSON.parse(body) : {};
+  // The engine is fixed when the intent is created. Refused by name rather
+  // than ignored, so a caller never believes it switched engines.
+  if (data.engine !== undefined) {
+    return response(400, {
+      error: 'engine cannot be changed after creation',
+      code: 'engine_immutable',
+    });
+  }
+  // A native draft has no stage plan to select, so the plan inputs are refused
+  // before any of them reaches the plan resolution below.
+  if (isNativeExecution(meta)) {
+    const unsupported = nativeUnsupportedInputError(data);
+    if (unsupported) return response(400, unsupported);
+  }
+  // The body's conversation language as a raw tag (#784). The object form is a
+  // reopened draft echoing a stored value; it is accepted ONLY with a string
+  // tag, so a malformed object cannot masquerade as an explicit clear — it
+  // falls through to normalization, which rejects a non-string.
+  const rawConversationLanguage =
+    typeof data.conversationLanguage === 'object' &&
+    data.conversationLanguage !== null &&
+    typeof data.conversationLanguage.tag === 'string'
+      ? data.conversationLanguage.tag
+      : data.conversationLanguage;
   // The settings path normalises against this row and diffs the timeline
   // against it, so on that path the row has to be the exact pre-image this
   // write replaces — it is re-read CONSISTENTLY rather than letting a
@@ -3981,7 +5022,22 @@ const handleUpdateIntent = async ({ event, body, projectId, intentId, response }
   // Only this path pays: a save that neither mentions settings nor finds any
   // recorded keeps the single eventually consistent read it has always made,
   // which is the save every unpinned, 2.3.3, 2.8.2 and 2.9.0 draft makes.
-  if (data.aidlcSettings !== undefined || meta.aidlcSettings) {
+  //
+  // The conversation-language diff decides whether the save writes the field
+  // at all, so it needs the same exact pre-image whenever the body mentions the
+  // language. A stale row that already shows the requested tag would otherwise
+  // drop a real change: the draft revision is read consistently elsewhere, so
+  // the CAS below does not catch a stale language value.
+  //
+  // A native draft's model change is merged into the stored per-CLI map and
+  // diffed against it, so it needs that pre-image for the same reason.
+  const cliModelsRequested = isNativeExecution(meta) && data.cliModels !== undefined;
+  if (
+    data.aidlcSettings !== undefined ||
+    meta.aidlcSettings ||
+    data.conversationLanguage !== undefined ||
+    cliModelsRequested
+  ) {
     meta = (await store.getExecution(intentId, { consistentRead: true })) ?? meta;
   }
   // A body that carries `aidlcSettings: null` for an intent that has none
@@ -4055,6 +5111,49 @@ const handleUpdateIntent = async ({ event, body, projectId, intentId, response }
       return response(400, { error: 'scope must be a non-empty string' });
     }
     patch.scope = data.scope;
+  }
+  // Conversation language override (#784): re-resolved from the tag here, like
+  // the space PUT, so the stored display names can never disagree with the
+  // stored tag. `null` clears — the run then states no language at all, which
+  // is deliberately different from "the space's current value" (the intent is
+  // a snapshot; the space is not re-read after create).
+  //
+  // An invalid value in a body that also carries other fields is DROPPED (the
+  // stored language is kept) and named in the response, never a 400: the
+  // collaborative autosave sends the language beside the title and prompt, so
+  // refusing the body would stop every member's draft from persisting over
+  // one bad tag — for example one the browser's newer ICU names but this
+  // runtime's does not. A body that carries ONLY the language keeps the 400,
+  // the answer a direct caller can act on.
+  let conversationLanguageChanged = false;
+  let conversationLanguageDropped = null;
+  if (data.conversationLanguage !== undefined) {
+    const normalized = normalizeConversationLanguage(rawConversationLanguage);
+    if (normalized.error) {
+      if (Object.keys(data).filter((key) => key !== 'ifDraftRevision').length === 1) {
+        return response(400, { error: normalized.error.message, code: normalized.error.code });
+      }
+      conversationLanguageDropped = normalized.error.message;
+    } else {
+      conversationLanguageChanged =
+        (meta.conversationLanguage?.tag ?? null) !== (normalized.value?.tag ?? null);
+      if (conversationLanguageChanged) patch.conversationLanguage = normalized.value; // null clears
+    }
+  }
+  // The model a native draft runs a CLI with. A native intent has no stage plan
+  // whose agents could name a model, so the member picks it on the draft. The
+  // change lands on the per-CLI snapshot the draft took from the space, which
+  // is where a run reads its model from: a model id sets that CLI's model, null
+  // removes it, and a CLI the body does not name keeps its value. A platform
+  // draft does not read the field, as before.
+  let cliModelsChanged = false;
+  if (cliModelsRequested) {
+    const next = patchCliModels(meta.cliModels, data.cliModels);
+    if (!next.valid) {
+      return response(400, { error: 'Invalid cliModels configuration', issues: next.issues });
+    }
+    cliModelsChanged = next.changed;
+    if (cliModelsChanged) patch.cliModels = next.value;
   }
   // Per-intent AI-DLC settings travel with the selection they belong to, in
   // this one body, under this one CAS — which is what makes them
@@ -4264,6 +5363,38 @@ const handleUpdateIntent = async ({ event, body, projectId, intentId, response }
         .catch((err) => logger.error('AI-DLC settings event append failed', err));
     }
   }
+  if (conversationLanguageChanged) {
+    const editor = getResponder(event);
+    for (const summary of describeConversationLanguageChange({
+      previous: meta.conversationLanguage ?? null,
+      next: patch.conversationLanguage ?? null,
+    })) {
+      await store
+        .appendEvent({
+          executionId: intentId,
+          type: 'v2.intent.settings.changed',
+          actor: editor.displayName || editor.sub,
+          summary,
+        })
+        .catch((err) => logger.error('Conversation language event append failed', err));
+    }
+  }
+  if (cliModelsChanged) {
+    const editor = getResponder(event);
+    for (const summary of describeCliModelsChange({
+      previous: meta.cliModels ?? null,
+      next: patch.cliModels,
+    })) {
+      await store
+        .appendEvent({
+          executionId: intentId,
+          type: 'v2.intent.settings.changed',
+          actor: editor.displayName || editor.sub,
+          summary,
+        })
+        .catch((err) => logger.error('CLI model event append failed', err));
+    }
+  }
   return response(200, {
     ...mapIntent(updated),
     // The settings this selection does not author, so the page can say
@@ -4271,6 +5402,10 @@ const handleUpdateIntent = async ({ event, body, projectId, intentId, response }
     // dropped, which is every save of every intent that has no settings.
     ...(settingsDropped.length
       ? { aidlcSettingsDropped: settingsDropped.map(({ key }) => key) }
+      : {}),
+    // The invalid language this save carried and did not apply (see above).
+    ...(conversationLanguageDropped
+      ? { conversationLanguageDropped: conversationLanguageDropped }
       : {}),
   });
 };
@@ -4299,8 +5434,8 @@ const handleDeleteIntent = async ({
   if (!meta || meta.projectId !== projectId) {
     return response(404, { error: 'Intent not found' });
   }
-  if (auth.role !== 'owner' && auth.role !== 'admin') {
-    return response(403, { error: 'Only project owners and admins can delete intents' });
+  if (auth.role !== 'owner') {
+    return response(403, { error: 'Only project owners can delete intents' });
   }
   // The two-pass, intent_id-guarded cascade (Yjs → Neptune → DynamoDB) lives
   // in shared/intent-deletion so the projects lambda reuses it verbatim on a
@@ -4322,6 +5457,12 @@ const handleDeleteIntent = async ({
       sessionCleanupStore,
       artifactsBucket: ARTIFACTS_BUCKET(),
       actor: responder.displayName || responder.sub,
+      retireExecutionGrants: async (reason) => {
+        const retired = await retireExecutionGrants(intentId, reason, {
+          ifOrchestratorRunId: meta.orchestratorRunId ?? null,
+        });
+        if (retired?.superseded) throw new StaleRunRequestError(intentId);
+      },
       force: false,
     });
   } catch (err) {
@@ -4331,6 +5472,8 @@ const handleDeleteIntent = async ({
           'Intent is RUNNING, cannot delete — wait for it to park or finish, or cancel it first',
       });
     }
+    if (err instanceof GatewayGrantRetirementError) return grantRetirementUnavailable(response);
+    if (err instanceof StaleRunRequestError) return staleRunRequest(response);
     if (err instanceof SessionReleaseHandoffError) {
       // Nothing was removed: the intent still owns its workspace sessions.
       logger.error('Intent delete: workspace release could not be handed off', err, {
@@ -4386,8 +5529,12 @@ const handleDeriveIntent = async ({ event, projectId, intentId, response }) => {
     ...(meta.cliModels ? { cliModels: meta.cliModels } : {}),
     ...(meta.tierModels ? { tierModels: meta.tierModels } : {}),
   };
+  // The derive mutates the projection, so its result is returned even when
+  // the grant's retirement afterwards fails (logged, jti kept on META) —
+  // unless the jti could not be recorded either: then 503.
+  let deriveGrant = null;
   try {
-    const agentCredentialGrant = await issueInvocationAgentCredentialGrant({
+    const { agentCredentialGrant, agentSandbox } = await prepareInvocationAgentAuth({
       purpose: 'execution',
       projectId,
       executionId: intentId,
@@ -4395,6 +5542,7 @@ const handleDeriveIntent = async ({ event, projectId, intentId, response }) => {
       agentCli: meta.agentCli,
       runtimeCapabilities: meta.environment,
     });
+    deriveGrant = await issueSyncGatewayGrant(payload.command, { projectId, intentId });
     const res = await agentcore.send(
       new InvokeAgentRuntimeCommand({
         ...deriveRuntimeTarget,
@@ -4404,12 +5552,18 @@ const handleDeriveIntent = async ({ event, projectId, intentId, response }) => {
         payload: Buffer.from(
           JSON.stringify({
             ...payload,
+            agentSandbox,
             ...(agentCredentialGrant ? { agentCredentialGrant } : {}),
+            ...deriveGrant.fields,
           }),
         ),
       }),
     );
+    // The command is over once its whole response body has arrived.
     const text = res.response ? await res.response.transformToString() : '';
+    const deriveGrantRetirement = await deriveGrant.retire();
+    deriveGrant = null;
+    if (deriveGrantRetirement === 'unrecorded') return grantRetirementUnrecorded(response);
     const out = text ? JSON.parse(text) : {};
     if (out.ok === false) {
       return response(422, {
@@ -4428,6 +5582,9 @@ const handleDeriveIntent = async ({ event, projectId, intentId, response }) => {
     });
   } catch (err) {
     logger.error('[derive] runtime invoke failed', err);
+    if (deriveGrant && (await deriveGrant.retire()) === 'unrecorded') {
+      return grantRetirementUnrecorded(response);
+    }
     return response(502, { error: 'Failed to invoke the derive runtime' });
   }
 };
@@ -4435,9 +5592,7 @@ const handleDeriveIntent = async ({ event, projectId, intentId, response }) => {
 // POST /projects/{projectId}/intents/{intentId}/delivery
 // Publication recovery is independent of stage recovery and always scoped
 // to the current run. Preview performs reads only, including old executions.
-const handleRetryDelivery = async ({ body, projectId, intentId, sub, auth, response }) => {
-  if (auth.role !== 'owner' && auth.role !== 'admin')
-    return response(403, { error: 'Only project owners and admins can retry delivery' });
+const handleRetryDelivery = async ({ g, body, projectId, intentId, sub, response }) => {
   const records = await store.getExecutionRecords(intentId, {
     includeOutputs: false,
     consistentRead: true,
@@ -4448,18 +5603,19 @@ const handleRetryDelivery = async ({ body, projectId, intentId, sub, auth, respo
   try {
     const resolved = await intentMethodology.loadPlan(meta);
     if (!resolved.valid || !resolved.plan)
-      return response(409, { error: 'The pinned workflow cannot be verified for delivery' });
+      return response(409, { error: 'Couldn’t check the workflow used for this run.' });
     const preview = await previewDelivery({
       meta,
       records,
       plan: resolved.plan,
+      graphPrs: usesLegacyPrRecords(records) ? await fetchPullRequests(g, intentId) : [],
       operation: sourceControlOperation,
     });
     if (input.preview)
       return response(200, { ...preview, delivery: deliveryView(meta, preview.delivery) });
     if (!input.previewToken || input.previewToken !== preview.previewToken)
       return response(409, {
-        error: 'Delivery state changed. Check delivery again before retrying.',
+        error: 'The branch or pull request changed. Check again.',
         code: 'delivery_preview_changed',
       });
     const claimed = await store.claimDelivery({
@@ -4491,8 +5647,7 @@ const handleRetryDelivery = async ({ body, projectId, intentId, sub, auth, respo
       // immediately releasing it could overlap an already running publisher.
       return response(202, {
         delivery: deliveryView(meta, claimed),
-        message:
-          'Delivery launch is uncertain. Refresh status; the attempt lease expires automatically.',
+        message: 'Refresh the page to check whether a pull request was opened.',
       });
     }
     return response(202, { delivery: deliveryView(meta, claimed) });
@@ -4505,7 +5660,7 @@ const handleRetryDelivery = async ({ body, projectId, intentId, sub, auth, respo
         error:
           error.statusCode === 409
             ? error.message
-            : 'Delivery or execution changed. Refresh before retrying.',
+            : 'The run changed. Refresh the page and check for pull requests again.',
         code: error.code ?? 'delivery_changed',
       });
     throw error;
@@ -4518,16 +5673,147 @@ const handleRetryDelivery = async ({ body, projectId, intentId, sub, auth, respo
 // dependents remain pending, and every active lane in the affected section
 // is replayed from the section start so a sibling that consumed the wrong
 // gate answer cannot be integrated.
-const handleRepairIntent = async ({ event, projectId, intentId, auth, g, response }) => {
-  if (auth.role !== 'owner' && auth.role !== 'admin') {
-    return response(403, { error: 'Only project owners and admins can repair intents' });
-  }
+const handleRepairIntent = async ({ event, projectId, intentId, g, response, role }) => {
   const meta = await store.getExecution(intentId, { consistentRead: true });
   if (!meta || meta.projectId !== projectId) {
     return response(404, { error: 'Intent not found' });
   }
+  const validationDenied = validationIntentDenied(event, meta, response);
+  if (validationDenied) return validationDenied;
   if (!['RUNNING', 'WAITING', 'FAILED'].includes(meta.status)) {
     return response(409, { error: `Intent is ${meta.status}; no active run can be repaired` });
+  }
+
+  // The relaunch of a repair whose cleanup is done: guarded on the retired
+  // run id the repair wrote and on META owing no grant retirement. Shared
+  // by a fresh repair and by a retry that resumes a recorded relaunch
+  // (META.repairRelaunch) whose guarded write was refused.
+  const relaunchRepair = async ({
+    repairId,
+    retiredRunId,
+    sectionIndex,
+    fromStageId,
+    laneSlugs,
+    archivedArtifactCount,
+    mcpLaunchUpdate,
+  }) => {
+    const relauncher = getResponder(event);
+    const durableExecutionName = durableExecutionNameForIntent(intentId);
+    // Fenced on the retired run id and on META owing no grant retirement (a
+    // derive may have recorded a jti since the pending ones were retired);
+    // on a refusal the old run is already retired and META keeps the
+    // recorded relaunch, so the repair can simply be retried. The recorded
+    // relaunch is cleared only once the orchestrator is invoked, so a
+    // failed invoke (rolled back to FAILED) is resumable too.
+    let relaunched;
+    try {
+      relaunched = await relaunchWithoutPendingGrants(
+        intentId,
+        () =>
+          store.updateExecution({
+            ifNoPendingGrantRetirements: true,
+            ifOrchestratorRunId: retiredRunId,
+            executionId: intentId,
+            projectId,
+            status: 'CREATED',
+            fromStatus: 'FAILED',
+            startedAt: meta.startedAt,
+            durableExecutionName,
+            durableExecutionArn: null,
+            orchestratorStartedAt: null,
+            orchestratorExpiresAt: null,
+            pendingHumanTaskId: null,
+            resumeRequired: null,
+            failureReason: null,
+            failure: null,
+            completedAt: null,
+            rewindFromStageId: fromStageId,
+            startedBy: relauncher.sub,
+            starterName: relauncher.displayName,
+            starterEmail: relauncher.email,
+            ...mcpLaunchUpdate,
+          }),
+        response,
+      );
+    } catch (error) {
+      if (error?.name === 'ConditionalCheckFailedException') return staleRunRequest(response);
+      throw error;
+    }
+    if (relaunched.refused) return relaunched.refused;
+    const { updated } = relaunched;
+    try {
+      // Only after this request won the fenced write: a stale retry must
+      // never delete the checkpoint of a run another request launched.
+      await store.deleteWorkflowCheckpoint(intentId);
+      const invoked = await invokeOrchestrator(
+        {
+          action: 'start',
+          intentId,
+          executionId: intentId,
+          startAtStageId: fromStageId,
+        },
+        { durableExecutionName },
+      );
+      if (invoked?.durableExecutionArn) {
+        await store
+          .updateExecution({
+            executionId: intentId,
+            durableExecutionArn: invoked.durableExecutionArn,
+          })
+          .catch((error) => logger.error('Repair durable execution ARN stamp failed', error));
+      }
+      await store
+        .updateExecution({ executionId: intentId, repairRelaunch: null })
+        .catch((error) => logger.warn('Repair relaunch record could not be cleared', { error }));
+    } catch (error) {
+      await store.updateExecution({
+        executionId: intentId,
+        projectId,
+        status: 'FAILED',
+        fromStatus: 'CREATED',
+        startedAt: meta.startedAt,
+        pendingHumanTaskId: null,
+        failureReason: 'lane_repair_relaunch_failed',
+        durableExecutionArn: null,
+      });
+      throw error;
+    }
+    return response(202, {
+      intent: mapIntent(updated),
+      repair: {
+        repairId,
+        sectionIndex,
+        laneSlugs,
+        archivedArtifactCount,
+        fromStageId,
+      },
+    });
+  };
+
+  // A repair that this intent's META still records (its retired run was
+  // never replaced): `phase: 'relaunch'` once every cleanup step landed,
+  // `phase: 'cleanup'` before that. A relaunch-phase record is resumed
+  // directly; a cleanup-phase record redoes the (idempotent) cleanup for
+  // the recorded section and lanes instead of re-scanning eligibility,
+  // which the half-done cleanup may already have erased.
+  const recorded =
+    meta.status === 'FAILED' &&
+    meta.repairRelaunch?.retiredRunId &&
+    meta.orchestratorRunId === meta.repairRelaunch.retiredRunId
+      ? meta.repairRelaunch
+      : null;
+  if (recorded?.phase === 'relaunch') {
+    const resumeBlocked = await sourceControlLaunchGuard(meta, response);
+    if (resumeBlocked) return resumeBlocked;
+    const resumeMcpLaunch = await prepareMcpLaunch(g, meta);
+    if (resumeMcpLaunch.error) {
+      return response(resumeMcpLaunch.statusCode, resumeMcpLaunch.error);
+    }
+    return relaunchRepair({
+      ...recorded,
+      archivedArtifactCount: 0,
+      mcpLaunchUpdate: resumeMcpLaunch.update,
+    });
   }
 
   // Consistent: an answer committed just before this read must be seen.
@@ -4572,12 +5858,21 @@ const handleRepairIntent = async ({ event, projectId, intentId, auth, g, respons
           pr.number != null,
       ),
   );
-  if (orphaned.length === 0 && prUnits.length === 0) {
+  if (!recorded && orphaned.length === 0 && prUnits.length === 0) {
     return response(409, {
       error: 'No orphaned parallel lane waits or recoverable PR reviews were detected',
       code: 'repair_not_needed',
     });
   }
+  // Recovery: Members repair a failed run or an orphaned wait. Repairing a
+  // healthy PR review, or a run a human aborted, stays an Owner decision.
+  if (
+    role !== 'owner' &&
+    (explicitlyAborted(meta) || (!recorded && orphaned.length === 0 && meta.status !== 'FAILED'))
+  )
+    return response(403, {
+      error: 'Only project owners can repair a healthy or aborted run',
+    });
   const sectionIndexes = [
     ...new Set(
       [
@@ -4586,13 +5881,13 @@ const handleRepairIntent = async ({ event, projectId, intentId, auth, g, respons
       ].filter((index) => index !== null && index !== undefined && Number.isInteger(Number(index))),
     ),
   ];
-  if (sectionIndexes.length !== 1) {
+  if (!recorded && sectionIndexes.length !== 1) {
     return response(409, {
       error: 'Repair currently requires all orphaned lanes to belong to one section',
       sections: sectionIndexes,
     });
   }
-  const sectionIndex = Number(sectionIndexes[0]);
+  const sectionIndex = Number(recorded ? recorded.sectionIndex : sectionIndexes[0]);
   const repairableStates = new Set([
     'READY',
     'RUNNING',
@@ -4610,7 +5905,9 @@ const handleRepairIntent = async ({ event, projectId, intentId, auth, g, respons
       !hasUnitSkipDecision(unit, records.unitPlan) &&
       repairableStates.has(unit.state),
   );
-  const repairSlugs = [...new Set(repairUnits.map((unit) => unit.slug))];
+  const repairSlugs = recorded
+    ? [...recorded.laneSlugs]
+    : [...new Set(repairUnits.map((unit) => unit.slug))];
   if (repairSlugs.length === 0) {
     return response(409, { error: 'No active lanes are available to repair' });
   }
@@ -4645,14 +5942,15 @@ const handleRepairIntent = async ({ event, projectId, intentId, auth, g, respons
     return row && !completedStageStates.has(row.state);
   });
   const responder = getResponder(event);
-  const repairId = `repair-${randomUUID()}`;
+  const repairId = recorded?.repairId ?? `repair-${randomUUID()}`;
   const repairReason = `Recover durable parallel work in section ${sectionIndex}`;
   const sourceControlBlocked = await sourceControlLaunchGuard(meta, response);
   if (sourceControlBlocked) return sourceControlBlocked;
 
   // Reconcile provider truth before retiring the old execution. A merged PR
-  // is accepted only when the exact reviewed head is reachable from the
-  // intent branch; open drafts are retained for the resumed lane.
+  // is accepted only when the exact reviewed head, or the merge result of a
+  // squash or rebase merge of it, is reachable from the intent branch; open
+  // drafts are retained for the resumed lane.
   const repairPrs = (records.unitPrs ?? []).filter(
     (pr) => Number(pr.sectionIndex) === sectionIndex && repairSlugs.includes(pr.unitSlug),
   );
@@ -4672,25 +5970,25 @@ const handleRepairIntent = async ({ event, projectId, intentId, auth, g, respons
       if (!status?.state) {
         throw new Error(`${pr.repository}#${pr.number}: provider status unavailable`);
       }
-      let mergedHeadIsAncestor = null;
+      let mergedHeadDelivered = null;
       if (status.state === 'merged') {
-        const reviewedHead = pr.readyHeadSha ?? pr.headSha ?? status.headSha;
-        mergedHeadIsAncestor =
-          Boolean(reviewedHead) &&
-          Boolean(
-            await sourceControlOperation({
-              projectId,
-              provider,
-              repo: pr.repository,
-              operation: 'is-ancestor',
-              args: {
-                ancestorSha: reviewedHead,
-                descendantRef: pr.targetBranch ?? meta.branch,
-              },
-            }),
-          );
+        mergedHeadDelivered = await mergedUnitPrDelivered({
+          acceptedHeadSha: pr.readyHeadSha ?? pr.headSha ?? status.headSha,
+          status,
+          targetRef: pr.targetBranch ?? meta.branch,
+          isAncestor: async (ancestorSha, descendantRef) =>
+            Boolean(
+              await sourceControlOperation({
+                projectId,
+                provider,
+                repo: pr.repository,
+                operation: 'is-ancestor',
+                args: { ancestorSha, descendantRef },
+              }),
+            ),
+        });
       }
-      remotePrs.set(pr.sk, { status, mergedHeadIsAncestor });
+      remotePrs.set(pr.sk, { status, mergedHeadDelivered });
     }
   } catch (error) {
     logger.error('Repair provider reconciliation failed', error);
@@ -4723,18 +6021,43 @@ const handleRepairIntent = async ({ event, projectId, intentId, auth, g, respons
   const resumeBlockedLate = await laneResumeBlocksRepair(latest.meta ?? meta, latest);
   if (resumeBlockedLate) return response(409, resumeBlockedLate);
 
-  await store.updateExecution({
-    executionId: intentId,
-    projectId,
-    status: 'FAILED',
-    fromStatus: meta.status,
-    startedAt: meta.startedAt,
-    pendingHumanTaskId: null,
-    resumeRequired: null,
-    failureReason: 'lane_repair_in_progress',
-    completedAt: null,
-    orchestratorRunId: `retired-${randomBytes(8).toString('hex')}`,
-  });
+  // Fail-closed, before the first write: nothing changes if it fails, and a
+  // request that lost a race with another relaunch (META names another
+  // run) is refused as stale.
+  const repairPendingRefused = await retirePendingGrantsOrRefuse(meta, response);
+  if (repairPendingRefused) return repairPendingRefused;
+  const repairRetirementRefused = await retireExecutionGrantsOrRefuse(
+    intentId,
+    'lane_repair',
+    response,
+    { ifOrchestratorRunId: meta.orchestratorRunId ?? null },
+  );
+  if (repairRetirementRefused) return repairRetirementRefused;
+  const repairRelaunchRecord = {
+    repairId,
+    retiredRunId: recorded?.retiredRunId ?? `retired-${randomBytes(8).toString('hex')}`,
+    sectionIndex,
+    fromStageId: sectionStages[0].stageId,
+    laneSlugs: repairSlugs,
+  };
+  const repairRetiredRunId = repairRelaunchRecord.retiredRunId;
+  if (!recorded) {
+    await store.updateExecution({
+      executionId: intentId,
+      projectId,
+      status: 'FAILED',
+      fromStatus: meta.status,
+      startedAt: meta.startedAt,
+      pendingHumanTaskId: null,
+      resumeRequired: null,
+      failureReason: 'lane_repair_in_progress',
+      completedAt: null,
+      orchestratorRunId: repairRetiredRunId,
+      // Recorded before any destructive cleanup, in the cleanup phase: a
+      // request that dies mid-cleanup is finished by a retried repair.
+      repairRelaunch: { ...repairRelaunchRecord, phase: 'cleanup' },
+    });
+  }
   if (priorDurableExecutionArn) {
     try {
       await lambdaClient.send(
@@ -4769,6 +6092,30 @@ const handleRepairIntent = async ({ event, projectId, intentId, auth, g, respons
           code: 'durable_stop_failed',
         });
       }
+    }
+    // A RUNNING old run could still sign grants until the stop above
+    // landed; retire again now that it can sign no more. A failure leaves
+    // META FAILED/repairable (like a failed stop), so the repair is retried.
+    // Fenced on the retired run id this repair wrote: if another request
+    // replaced it meanwhile, that request owns the run and this one stops.
+    const postStopRetirementRefused = await retireExecutionGrantsOrRefuse(
+      intentId,
+      'lane_repair',
+      response,
+      { ifOrchestratorRunId: repairRetiredRunId },
+    );
+    if (postStopRetirementRefused) {
+      if (postStopRetirementRefused.statusCode === 503) {
+        await store
+          .updateExecution({
+            executionId: intentId,
+            projectId,
+            failureReason: 'lane_repair_grant_retirement_failed',
+            ifOrchestratorRunId: repairRetiredRunId,
+          })
+          .catch(() => {});
+      }
+      return postStopRetirementRefused;
     }
   }
 
@@ -4812,8 +6159,8 @@ const handleRepairIntent = async ({ event, projectId, intentId, auth, g, respons
     let state;
     let repositoryOutcome = null;
     if (status.state === 'merged') {
-      state = remote.mergedHeadIsAncestor ? 'MERGED' : 'FAILED';
-      repositoryOutcome = remote.mergedHeadIsAncestor ? 'merged' : 'ready_head_not_on_intent';
+      state = remote.mergedHeadDelivered ? 'MERGED' : 'FAILED';
+      repositoryOutcome = remote.mergedHeadDelivered ? 'merged' : 'ready_head_not_on_intent';
     } else if (status.state === 'closed') {
       state = 'CLOSED';
       repositoryOutcome = 'closed_without_merge';
@@ -4894,70 +6241,27 @@ const handleRepairIntent = async ({ event, projectId, intentId, auth, g, respons
     })
     .catch(() => {});
 
-  const fromStageId = sectionStages[0].stageId;
-  const durableExecutionName = durableExecutionNameForIntent(intentId);
-  await store.deleteWorkflowCheckpoint(intentId);
-  const updated = await store.updateExecution({
-    executionId: intentId,
-    projectId,
-    status: 'CREATED',
-    fromStatus: 'FAILED',
-    startedAt: meta.startedAt,
-    durableExecutionName,
-    durableExecutionArn: null,
-    orchestratorStartedAt: null,
-    orchestratorExpiresAt: null,
-    pendingHumanTaskId: null,
-    resumeRequired: null,
-    failureReason: null,
-    failure: null,
-    completedAt: null,
-    rewindFromStageId: fromStageId,
-    startedBy: responder.sub,
-    starterName: responder.displayName,
-    starterEmail: responder.email,
-    ...mcpLaunch.update,
-  });
+  // Every cleanup step landed (stage resets, PR reconciliation, unit rows
+  // with recoveryPreserveCompleted): from here a retry only relaunches.
   try {
-    const invoked = await invokeOrchestrator(
-      {
-        action: 'start',
-        intentId,
-        executionId: intentId,
-        startAtStageId: fromStageId,
-      },
-      { durableExecutionName },
-    );
-    if (invoked?.durableExecutionArn) {
-      await store
-        .updateExecution({
-          executionId: intentId,
-          durableExecutionArn: invoked.durableExecutionArn,
-        })
-        .catch((error) => logger.error('Repair durable execution ARN stamp failed', error));
-    }
-  } catch (error) {
     await store.updateExecution({
       executionId: intentId,
-      projectId,
-      status: 'FAILED',
-      fromStatus: 'CREATED',
-      startedAt: meta.startedAt,
-      pendingHumanTaskId: null,
-      failureReason: 'lane_repair_relaunch_failed',
-      durableExecutionArn: null,
+      repairRelaunch: { ...repairRelaunchRecord, phase: 'relaunch' },
+      ifOrchestratorRunId: repairRetiredRunId,
     });
+  } catch (error) {
+    if (error?.name === 'ConditionalCheckFailedException') return staleRunRequest(response);
     throw error;
   }
-  return response(202, {
-    intent: mapIntent(updated),
-    repair: {
-      repairId,
-      sectionIndex,
-      laneSlugs: repairSlugs,
-      archivedArtifactCount: archivedArtifacts.length,
-      fromStageId,
-    },
+
+  return relaunchRepair({
+    repairId,
+    retiredRunId: repairRetiredRunId,
+    sectionIndex,
+    fromStageId: sectionStages[0].stageId,
+    laneSlugs: repairSlugs,
+    archivedArtifactCount: archivedArtifacts.length,
+    mcpLaunchUpdate: mcpLaunch.update,
   });
 };
 
@@ -4969,7 +6273,7 @@ const handleRepairIntent = async ({ event, projectId, intentId, auth, g, respons
 // supersedes the artifacts those stages produced (kept for lineage), records
 // the guidance as a rewind STEER row (injected into the restarted stage's
 // prompt), and relaunches the orchestrator at that stage.
-const handleRewindIntent = async ({ event, body, projectId, intentId, g, response }) => {
+const handleRewindIntent = async ({ event, body, projectId, intentId, g, response, role }) => {
   const data = body ? JSON.parse(body) : {};
   const requestedFromStageId = typeof data.fromStageId === 'string' ? data.fromStageId : '';
   // Guidance is OPTIONAL: with guidance this is a steering rewind (a
@@ -4981,6 +6285,8 @@ const handleRewindIntent = async ({ event, body, projectId, intentId, g, respons
   if (!meta || meta.projectId !== projectId) {
     return response(404, { error: 'Intent not found' });
   }
+  const validationDenied = validationIntentDenied(event, meta, response);
+  if (validationDenied) return validationDenied;
   const REWINDABLE = new Set(['SUCCEEDED', 'FAILED', 'WAITING', 'CANCELLED']);
   if (!REWINDABLE.has(meta.status)) {
     return response(409, {
@@ -5063,7 +6369,30 @@ const handleRewindIntent = async ({ event, body, projectId, intentId, g, respons
       }
     }
   }
+  // Recovery: any writer may retry the failed stage of a FAILED run without
+  // guidance. An Abort, guidance, un-skipping, or rewinding an earlier (or any
+  // non-failed) stage keeps decision permission.
+  const recoveryRetry =
+    meta.status === 'FAILED' &&
+    !explicitlyAborted(meta) &&
+    !guidance &&
+    !unskipping &&
+    (
+      await store.getExecutionRecords(intentId, { includeOutputs: false, consistentRead: true })
+    ).stages.some((stage) => stage.stageId === requestedFromStageId && stage.state === 'FAILED');
   const resetStages = stages.slice(idx);
+  // The recovery retry skips the stage fence but not the pending gates: the
+  // relaunch supersedes them, so another role's open question still needs
+  // its decider.
+  if (role !== 'owner' && (await enforceStageRoles(projectId)))
+    await requireRestartStageDecisions({
+      event,
+      meta,
+      intentId,
+      role,
+      stageIds: resetStages.map((stage) => stage.stageId),
+      gatesOnly: recoveryRetry,
+    });
   // Per-unit instance expansion (docs/v2-parallel.md WP4): a `forEach:
   // unit-of-work` stage has one STAGE row (and one artifact provenance id)
   // PER UNIT — a rewind must reset every lane's instance, and the touched
@@ -5106,9 +6435,25 @@ const handleRewindIntent = async ({ event, body, projectId, intentId, g, respons
 
   const mcpLaunch = await prepareMcpLaunch(g, meta);
   if (mcpLaunch.error) return response(mcpLaunch.statusCode, mcpLaunch.error);
+  // Grants first, fail-closed, before any write — the artifact archive
+  // below is not additive (it stamps superseded_at on the live artifacts),
+  // so a refused retirement must come before it: a 503 or a stale 409
+  // leaves the run, its artifacts and its rows exactly where they were.
+  // Conditional on the run this request validated, so a delayed duplicate
+  // rewind cannot retire the grants of the run the first one relaunched.
+  const rewindPendingRefused = await retirePendingGrantsOrRefuse(meta, response);
+  if (rewindPendingRefused) return rewindPendingRefused;
+  const rewindRetirementRefused = await retireExecutionGrantsOrRefuse(
+    intentId,
+    'rewound',
+    response,
+    { ifOrchestratorRunId: meta.orchestratorRunId ?? null },
+  );
+  if (rewindRetirementRefused) return rewindRetirementRefused;
   // Artifact history is a hard precondition for a restart. Snapshot before
   // META, gates, stage rows, lanes, or sessions are touched; a Neptune
-  // failure leaves the run exactly where it was and no relaunch occurs.
+  // failure leaves the run where it was (its grants already retired) and
+  // no relaunch occurs.
   const archivedArtifacts = await archiveArtifactsForStages({
     g,
     intentId,
@@ -5123,6 +6468,7 @@ const handleRewindIntent = async ({ event, body, projectId, intentId, g, respons
   // already superseded by the first cleanup step, with no action capable
   // of waking it. FAILED remains rewindable, so a repeated request can
   // safely finish an interrupted reset.
+  const rewindRetiredRunId = `retired-${randomBytes(8).toString('hex')}`;
   try {
     await store.updateExecution({
       executionId: intentId,
@@ -5135,7 +6481,7 @@ const handleRewindIntent = async ({ event, body, projectId, intentId, g, respons
       failureReason: 'rewind_in_progress',
       completedAt: null,
       ifOrchestratorRunId: meta.orchestratorRunId,
-      orchestratorRunId: `retired-${randomBytes(8).toString('hex')}`,
+      orchestratorRunId: rewindRetiredRunId,
     });
   } catch (error) {
     if (error?.name === 'ConditionalCheckFailedException') {
@@ -5157,6 +6503,27 @@ const handleRewindIntent = async ({ event, body, projectId, intentId, g, respons
     sectionIndexes: [...new Set(sectionStages.map((s) => s.parallelSection))],
     unitSlugs,
   });
+  // The old run kept its run id until the write above, so a concurrent gate
+  // answer could still resume it and have a grant issued after the first
+  // retirement. Retire again now that it is retired and stopped, fenced on
+  // the retired run id this rewind wrote (as lane repair does). A failure
+  // leaves META FAILED, so the rewind is simply retried.
+  const rewindPostStopRefused = await retireExecutionGrantsOrRefuse(intentId, 'rewound', response, {
+    ifOrchestratorRunId: rewindRetiredRunId,
+  });
+  if (rewindPostStopRefused) {
+    if (rewindPostStopRefused.statusCode === 503) {
+      await store
+        .updateExecution({
+          executionId: intentId,
+          projectId,
+          failureReason: 'rewind_grant_retirement_failed',
+          ifOrchestratorRunId: rewindRetiredRunId,
+        })
+        .catch(() => {});
+    }
+    return rewindPostStopRefused;
+  }
   // Record the guidance BEFORE resetting/relaunching: the restarted stage
   // reads pending steering at entry, so the correction can never be missed.
   // A guidance-less retry records no steering row — there is nothing to
@@ -5235,30 +6602,42 @@ const handleRewindIntent = async ({ event, body, projectId, intentId, g, respons
   // Relaunch at the rewind point. Same CAS + rollback discipline as /start.
   const durableExecutionName = durableExecutionNameForIntent(intentId);
   await store.deleteWorkflowCheckpoint(intentId);
-  const updated = await store.updateExecution({
-    executionId: intentId,
-    projectId,
-    status: 'CREATED',
-    fromStatus: 'FAILED',
-    startedAt: meta.startedAt,
-    durableExecutionName,
-    durableExecutionArn: null,
-    orchestratorStartedAt: null,
-    orchestratorExpiresAt: null,
-    pendingHumanTaskId: null,
-    resumeRequired: null,
-    failureReason: null,
-    failure: null,
-    completedAt: null,
-    rewindFromStageId: fromStageId,
-    startedBy: responder.sub,
-    starterName: responder.displayName,
-    starterEmail: responder.email,
-    // Un-skip: the rewind target leaves the intent's skip overlay so the
-    // relaunch (and every later plan recompute) actually runs it.
-    ...(unskipping ? { skipStageIds: rewindSkipIds.length ? rewindSkipIds : null } : {}),
-    ...mcpLaunch.update,
-  });
+  // Fenced on META owing no grant retirement (a derive may have recorded a
+  // jti since the pending ones were retired above); on a refusal the old
+  // run is already retired and the request can simply be retried.
+  const relaunched = await relaunchWithoutPendingGrants(
+    intentId,
+    () =>
+      store.updateExecution({
+        ifNoPendingGrantRetirements: true,
+        repairRelaunch: null,
+        executionId: intentId,
+        projectId,
+        status: 'CREATED',
+        fromStatus: 'FAILED',
+        startedAt: meta.startedAt,
+        durableExecutionName,
+        durableExecutionArn: null,
+        orchestratorStartedAt: null,
+        orchestratorExpiresAt: null,
+        pendingHumanTaskId: null,
+        resumeRequired: null,
+        failureReason: null,
+        failure: null,
+        completedAt: null,
+        rewindFromStageId: fromStageId,
+        startedBy: responder.sub,
+        starterName: responder.displayName,
+        starterEmail: responder.email,
+        // Un-skip: the rewind target leaves the intent's skip overlay so the
+        // relaunch (and every later plan recompute) actually runs it.
+        ...(unskipping ? { skipStageIds: rewindSkipIds.length ? rewindSkipIds : null } : {}),
+        ...mcpLaunch.update,
+      }),
+    response,
+  );
+  if (relaunched.refused) return relaunched.refused;
+  const { updated } = relaunched;
   try {
     const invoked = await invokeOrchestrator(
       {
@@ -5315,12 +6694,14 @@ const handleRewindIntent = async ({ event, body, projectId, intentId, g, respons
 //   - unit-lane stages are frozen once the unit plan is promoted (lanes
 //     are reshaped at the fan-out approval's skip matrix);
 //   - the new grid must resolve STRICTLY (no starved required inputs).
-const handleRecomposeIntent = async ({ event, body, projectId, intentId, g, response }) => {
+const handleRecomposeIntent = async ({ event, body, projectId, intentId, g, response, role }) => {
   const data = body ? JSON.parse(body) : {};
   const meta = await store.getExecution(intentId);
   if (!meta || meta.projectId !== projectId) {
     return response(404, { error: 'Intent not found' });
   }
+  const validationDenied = validationIntentDenied(event, meta, response);
+  if (validationDenied) return validationDenied;
   const RECOMPOSABLE = new Set(['WAITING', 'FAILED']);
   if (!RECOMPOSABLE.has(meta.status)) {
     return response(409, {
@@ -5354,6 +6735,29 @@ const handleRecomposeIntent = async ({ event, body, projectId, intentId, g, resp
       .filter(([id, v]) => v === 'EXECUTE' && !skipOverlay.has(id))
       .map(([id]) => id),
   );
+  // Stage decisions come before any check that answers with detail about the
+  // run's rows or plan (frozen violations, plan errors, the skipping policy):
+  // a member who may not decide the stages this grid changes, or the ones the
+  // run is executing or parked on, gets the 403 first. The changed stages come
+  // straight off the grid here; the relaunch stage is checked below, once the
+  // new plan resolves.
+  const stageRolesEnforced = role !== 'owner' && (await enforceStageRoles(projectId));
+  const currentPlanResult = await intentMethodology.loadPlan(meta);
+  // A grid that changes no stage leaves nothing to check here (and an empty
+  // list would deny); the check below covers the relaunch stage.
+  if (stageRolesEnforced) {
+    const currentIds = new Set(
+      (currentPlanResult.valid ? (currentPlanResult.plan?.stages ?? []) : []).map(
+        (stage) => stage.stageId,
+      ),
+    );
+    const changedIds = [
+      ...[...currentIds].filter((id) => !newStageIds.has(id)),
+      ...[...newStageIds].filter((id) => !currentIds.has(id)),
+    ];
+    if (changedIds.length > 0)
+      await requireRestartStageDecisions({ event, meta, intentId, role, stageIds: changedIds });
+  }
 
   // Frozen-past enforcement, from the run's own stage rows: a stage that
   // ran (or is running/parked) must stay EXECUTE; a stage the run already
@@ -5381,11 +6785,11 @@ const handleRecomposeIntent = async ({ event, body, projectId, intentId, g, resp
   // scheduled state — their membership can only change via rewind.
   const unitPlan = await store.getUnitPlan(intentId).catch(() => null);
   if (unitPlan) {
-    const currentPlanResult = await intentMethodology.loadPlan(meta, {
+    const prunedPlanResult = await intentMethodology.loadPlan(meta, {
       skipStageIds: priorSkipIds,
     });
     const currentSectionIds = new Set(
-      (currentPlanResult.plan?.stages ?? [])
+      (prunedPlanResult.plan?.stages ?? [])
         .filter((s) => s.parallelSection != null)
         .map((s) => s.stageId),
     );
@@ -5433,6 +6837,47 @@ const handleRecomposeIntent = async ({ event, body, projectId, intentId, g, resp
       error: 'Nothing left to run under the recomposed grid — every remaining stage is done',
     });
   }
+  // The stages whose membership the new grid changes, the relaunch point, and
+  // (inside the helper) everything the run is executing or parked on.
+  if (!currentPlanResult.valid || !currentPlanResult.plan) {
+    return response(409, {
+      error: 'Execution plan cannot be resolved',
+      errors: currentPlanResult.errors,
+    });
+  }
+  const newPlanIds = new Set(newPlan.stages.map((stage) => stage.stageId));
+  const currentPlanIds = new Set(currentPlanResult.plan.stages.map((stage) => stage.stageId));
+  const reshapedStageIds = [
+    ...[...currentPlanIds].filter((id) => !newPlanIds.has(id)),
+    ...[...newPlanIds].filter((id) => !currentPlanIds.has(id)),
+  ];
+  if (stageRolesEnforced)
+    await requireRestartStageDecisions({
+      event,
+      meta,
+      intentId,
+      role,
+      stageIds: [fromStage.stageId, ...reshapedStageIds],
+    });
+  // Mid-run stage skipping is the run's snapshotted policy (shared/stage-skip.js):
+  // with it off, the grid may not drop a stage the methodology requires. A run
+  // without the snapshot (created before the setting) counts as off, like the
+  // other skip routes. With it on, the grid may drop a required stage, as the
+  // composed grid at creation can (validateComposedGrid only keeps
+  // initialization); the gate-time skips stay CONDITIONAL-only either way.
+  // Checked after the stage decisions, so a member who may not decide the
+  // reshaped stages gets the 403 rather than the policy 400.
+  if (meta.stageSkipping !== 'enabled') {
+    const dropped = currentPlanResult.plan.stages.filter(
+      (stage) => !newPlanIds.has(stage.stageId) && stageSkipBlockReason(stage) !== null,
+    );
+    if (dropped.length > 0) {
+      return response(400, {
+        error: `Stage skipping is disabled for this intent — required stages cannot be skipped: ${dropped.map((stage) => stage.stageId).join(', ')}`,
+        code: 'stage_skipping_disabled',
+      });
+    }
+  }
   const responder = getResponder(event);
   const sourceControlBlocked = await sourceControlLaunchGuard(meta, response);
   if (sourceControlBlocked) return sourceControlBlocked;
@@ -5445,6 +6890,18 @@ const handleRecomposeIntent = async ({ event, body, projectId, intentId, g, resp
     .map((r) => r.stageInstanceId)
     .filter(Boolean);
   const recomposeRestartId = `restart-${randomUUID()}`;
+  // Grants first, fail-closed and fenced on the validated run, before the
+  // archive (which supersedes the live artifacts): a 503 or a stale 409
+  // leaves the run and its artifacts untouched.
+  const recomposePendingRefused = await retirePendingGrantsOrRefuse(meta, response);
+  if (recomposePendingRefused) return recomposePendingRefused;
+  const recomposeRetirementRefused = await retireExecutionGrantsOrRefuse(
+    intentId,
+    'recomposed',
+    response,
+    { ifOrchestratorRunId: meta.orchestratorRunId ?? null },
+  );
+  if (recomposeRetirementRefused) return recomposeRetirementRefused;
   await archiveArtifactsForStages({
     g,
     intentId,
@@ -5455,12 +6912,13 @@ const handleRecomposeIntent = async ({ event, body, projectId, intentId, g, resp
   });
 
   // Retire only after every affected artifact was durably snapshotted.
+  const recomposeRetiredRunId = `retired-${randomBytes(8).toString('hex')}`;
   try {
     await store.updateExecution({
       executionId: intentId,
       fromStatus: meta.status,
       ifOrchestratorRunId: meta.orchestratorRunId,
-      orchestratorRunId: `retired-${randomBytes(8).toString('hex')}`,
+      orchestratorRunId: recomposeRetiredRunId,
     });
   } catch (error) {
     if (error?.name === 'ConditionalCheckFailedException') {
@@ -5474,6 +6932,16 @@ const handleRecomposeIntent = async ({ event, body, projectId, intentId, g, resp
   }
   await retireParkedRun(intentId, `recomposed from ${fromStage.stageId}`);
   await stopRuntimeSessions(intentId, meta);
+  // Retire again now that the old run is retired and stopped (see rewind),
+  // fenced on the retired run id written above. A failure leaves META in its
+  // recomposable status with nothing relaunched, so the recompose is retried.
+  const recomposePostStopRefused = await retireExecutionGrantsOrRefuse(
+    intentId,
+    'recomposed',
+    response,
+    { ifOrchestratorRunId: recomposeRetiredRunId },
+  );
+  if (recomposePostStopRefused) return recomposePostStopRefused;
   for (const stageInstanceId of resetIds) {
     await store.resetStageRow({ executionId: intentId, stageInstanceId }).catch(() => {});
   }
@@ -5488,32 +6956,44 @@ const handleRecomposeIntent = async ({ event, body, projectId, intentId, g, resp
   const priorStatus = meta.status;
   const durableExecutionName = durableExecutionNameForIntent(intentId);
   await store.deleteWorkflowCheckpoint(intentId);
-  const updated = await store.updateExecution({
-    executionId: intentId,
-    projectId,
-    status: 'CREATED',
-    fromStatus: priorStatus,
-    startedAt: meta.startedAt,
-    durableExecutionName,
-    durableExecutionArn: null,
-    orchestratorStartedAt: null,
-    orchestratorExpiresAt: null,
-    pendingHumanTaskId: null,
-    failureReason: null,
-    failure: null,
-    completedAt: null,
-    rewindFromStageId: fromStage.stageId,
-    scope: newScope,
-    composedGrid: newGrid,
-    // Persist the pruned overlay (see priorSkipIds above) so META never
-    // pins a skip the new grid already excludes.
-    skipStageIds: priorSkipIds.length ? priorSkipIds : null,
-    planWarnings: planResult.warnings?.length ? planResult.warnings : null,
-    startedBy: responder.sub,
-    starterName: responder.displayName,
-    starterEmail: responder.email,
-    ...mcpLaunch.update,
-  });
+  // Fenced on META owing no grant retirement (a derive may have recorded a
+  // jti since the pending ones were retired above); on a refusal the old
+  // run is already retired and the request can simply be retried.
+  const relaunched = await relaunchWithoutPendingGrants(
+    intentId,
+    () =>
+      store.updateExecution({
+        ifNoPendingGrantRetirements: true,
+        repairRelaunch: null,
+        executionId: intentId,
+        projectId,
+        status: 'CREATED',
+        fromStatus: priorStatus,
+        startedAt: meta.startedAt,
+        durableExecutionName,
+        durableExecutionArn: null,
+        orchestratorStartedAt: null,
+        orchestratorExpiresAt: null,
+        pendingHumanTaskId: null,
+        failureReason: null,
+        failure: null,
+        completedAt: null,
+        rewindFromStageId: fromStage.stageId,
+        scope: newScope,
+        composedGrid: newGrid,
+        // Persist the pruned overlay (see priorSkipIds above) so META never
+        // pins a skip the new grid already excludes.
+        skipStageIds: priorSkipIds.length ? priorSkipIds : null,
+        planWarnings: planResult.warnings?.length ? planResult.warnings : null,
+        startedBy: responder.sub,
+        starterName: responder.displayName,
+        starterEmail: responder.email,
+        ...mcpLaunch.update,
+      }),
+    response,
+  );
+  if (relaunched.refused) return relaunched.refused;
+  const { updated } = relaunched;
   try {
     const invoked = await invokeOrchestrator(
       {
@@ -5570,7 +7050,7 @@ const handleIntentGraph = async ({ projectId, intentId, g, response }) => {
   if (!meta || meta.projectId !== projectId) {
     return response(404, { error: 'Intent not found' });
   }
-  return response(200, await fetchKnowledgeGraph(g, { projectId, intentId }));
+  return response(200, await fetchKnowledgeGraph(g, { projectId, intentId, store }));
 };
 
 // GET /projects/{projectId}/intents/{intentId}/audit — aggregated process
@@ -5580,7 +7060,12 @@ const handleIntentAudit = async ({ projectId, intentId, response }) => {
   if (!records.meta || records.meta.projectId !== projectId) {
     return response(404, { error: 'Intent not found' });
   }
-  return response(200, buildIntentAudit({ records }));
+  return response(200, {
+    ...buildIntentAudit({ records }),
+    completion: ['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(records.meta.status)
+      ? await assessExecutionCompletion({ records, loadPlan: intentMethodology.loadPlan })
+      : null,
+  });
 };
 
 // GET /projects/{projectId}/intents/{intentId}/outputs — the agent
@@ -5619,6 +7104,37 @@ const outputsCursor = (rows, afterSeq, nowMs) => {
   return cursor;
 };
 
+// A long run's transcript is tens of MB, so /outputs pages: a response holds
+// about OUTPUTS_PAGE_BYTES (as encoded in the Lambda response) and, when it
+// stops short, `more: true` with the `cursor` to send as the next afterSeq.
+const DEFAULT_OUTPUTS_PAGE_BYTES = 4 * 1024 * 1024;
+
+const outputsPageBytes = () => {
+  const configured = Number(process.env.OUTPUTS_PAGE_BYTES);
+  return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_OUTPUTS_PAGE_BYTES;
+};
+
+const mapOutput = (o) => ({
+  seq: o.seq,
+  stageInstanceId: o.stageInstanceId ?? null,
+  unitSlug: o.unitSlug ?? null,
+  sectionIndex: o.sectionIndex ?? null,
+  kind: o.kind,
+  content: o.content,
+  timestamp: o.timestamp,
+  ...(o.display ? { display: o.display } : {}),
+});
+
+// The leading rows that fit `budget` (at least one); `next` is the first row left out.
+const fitOutputs = (rows, budget) => {
+  let used = 0;
+  for (let i = 0; i < rows.length; i += 1) {
+    used += envelopeBytes(rows[i]);
+    if (i > 0 && used > budget) return { rows: rows.slice(0, i), next: rows[i] };
+  }
+  return { rows, next: null };
+};
+
 const handleIntentOutputs = async ({ event, projectId, intentId, response }) => {
   const meta = await store.getExecution(intentId);
   if (!meta || meta.projectId !== projectId) {
@@ -5635,40 +7151,134 @@ const handleIntentOutputs = async ({ event, projectId, intentId, response }) => 
     rawStage !== undefined
       ? { stageInstanceId: rawStage === 'intent' ? null : rawStage, filterByStage: true }
       : {};
-  let rows;
+  const budget = outputsPageBytes();
+  let page;
   let cursor;
+  let more;
   if (afterSeq == null) {
-    rows = await store.getOutputs(intentId, { ...stageFilter, afterSeq });
+    const read = await store.getOutputsPage(intentId, { ...stageFilter, maxBytes: budget });
+    page = fitOutputs(read.items.map(mapOutput), budget);
+    more = read.more || page.next !== null;
+    // Rows of other stages are not this pane's, so the last row returned is
+    // a complete cursor for it. (A read that found no rows drained the range.)
+    if (more) cursor = page.rows.at(-1).seq;
   } else {
     // Catch-up reads every chunk after the cursor (the stage filter is applied
     // here, not in DynamoDB) so the response can carry a `cursor` covering
     // other stages' chunks too. Without it a pane for a finished stage would
     // re-read every later chunk of the run on each poll.
-    const all = await store.getOutputs(intentId, { afterSeq });
-    cursor = outputsCursor(all, afterSeq, Date.now());
-    rows = stageFilter.filterByStage
-      ? all.filter((o) => (o.stageInstanceId ?? null) === stageFilter.stageInstanceId)
-      : all;
+    const read = await store.getOutputsPage(intentId, { afterSeq, maxBytes: budget });
+    cursor = outputsCursor(read.items, afterSeq, Date.now());
+    const rows = stageFilter.filterByStage
+      ? read.items.filter((o) => (o.stageInstanceId ?? null) === stageFilter.stageInstanceId)
+      : read.items;
+    page = fitOutputs(rows.map(mapOutput), budget);
+    // Never move the cursor past a row left out of this page.
+    if (page.next) cursor = Math.min(cursor, Number(page.next.seq) - 1);
+    more = read.more || page.next !== null;
   }
   return response(200, {
     ...(cursor !== undefined ? { cursor } : {}),
-    outputs: rows.map((o) => ({
-      seq: o.seq,
-      stageInstanceId: o.stageInstanceId ?? null,
-      unitSlug: o.unitSlug ?? null,
-      sectionIndex: o.sectionIndex ?? null,
-      kind: o.kind,
-      content: o.content,
-      timestamp: o.timestamp,
-      ...(o.display ? { display: o.display } : {}),
-    })),
+    ...(more ? { more: true } : {}),
+    outputs: page.rows,
   });
 };
 
-const handleGetIntent = async ({ projectId, intentId, g, response }) => {
-  // GET single — assembled detail DTO. Outputs are deliberately EXCLUDED
-  // (see /outputs above): they dominate the partition's size and the UI
-  // fetches them lazily per pane. `outputs: []` keeps the DTO shape stable.
+// GET /projects/{projectId}/intents/{intentId}/artifacts — current artifact
+// bodies, paged so no response nears the 6 MB Lambda limit. Ordered by logical
+// key (unique per head; ids may repeat across lanes), returned as
+// `contentKey` to match the detail's artifacts; `cursor` is opaque. A body over
+// the page budget gets a page to itself; only one too large for any response is
+// returned as `content: null, contentOmitted`.
+const DEFAULT_ARTIFACT_CONTENT_PAGE_BYTES = 4 * 1024 * 1024;
+// Below the 6 MB Lambda response limit, with room for the envelope's headers.
+const DEFAULT_ARTIFACT_CONTENT_ENTRY_BYTES = 5.75 * 1024 * 1024;
+const ARTIFACT_CONTENT_BATCH = 25;
+
+const positiveEnvNumber = (name, fallback) => {
+  const configured = Number(process.env[name]);
+  return Number.isFinite(configured) && configured > 0 ? configured : fallback;
+};
+const artifactContentPageBytes = () =>
+  positiveEnvNumber('ARTIFACT_CONTENT_PAGE_BYTES', DEFAULT_ARTIFACT_CONTENT_PAGE_BYTES);
+const artifactContentEntryBytes = () =>
+  Math.max(
+    artifactContentPageBytes(),
+    positiveEnvNumber('ARTIFACT_CONTENT_ENTRY_BYTES', DEFAULT_ARTIFACT_CONTENT_ENTRY_BYTES),
+  );
+
+// Bytes an entry adds to the proxy envelope: the body is JSON inside a JSON
+// string, so its escapes are escaped again.
+const envelopeBytes = (value) => Buffer.byteLength(JSON.stringify(JSON.stringify(value)));
+
+const handleIntentArtifactContents = async ({ event, projectId, intentId, g, response }) => {
+  const meta = await store.getExecution(intentId);
+  if (!meta || meta.projectId !== projectId) {
+    return response(404, { error: 'Intent not found' });
+  }
+  const rawCursor = event.queryStringParameters?.cursor;
+  let after = null;
+  if (rawCursor) {
+    after = Buffer.from(String(rawCursor), 'base64url').toString('utf8');
+    if (!after) return response(400, { error: 'cursor is invalid' });
+  }
+  const budget = artifactContentPageBytes();
+  const entryLimit = artifactContentEntryBytes();
+  // Heads come without bodies; bodies are read in small batches, so a page
+  // reads only (about) the bodies it returns.
+  const heads = (await readArtifactHeads(g, intentId, { withContent: false }))
+    .filter(({ logicalKey }) => after === null || logicalKey > after)
+    .toSorted((a, b) => (a.logicalKey < b.logicalKey ? -1 : a.logicalKey > b.logicalKey ? 1 : 0));
+  const artifacts = [];
+  let used = 0;
+  let last = null;
+  let full = false;
+  for (let start = 0; start < heads.length && !full; start += ARTIFACT_CONTENT_BATCH) {
+    const batch = heads.slice(start, start + ARTIFACT_CONTENT_BATCH);
+    const contents = await readArtifactContents(
+      g,
+      batch.map(({ head }) => head.vertexId),
+    );
+    for (const { logicalKey, head } of batch) {
+      const content = contents.get(head.vertexId) ?? null;
+      let entry = { id: head.id, contentKey: logicalKey, content };
+      let size = envelopeBytes(entry);
+      if (size > entryLimit) {
+        entry = { id: head.id, contentKey: logicalKey, content: null, contentOmitted: 'too_large' };
+        size = envelopeBytes(entry);
+      }
+      const alone = size > budget;
+      if (artifacts.length > 0 && (alone || used + size > budget)) {
+        full = true;
+        break;
+      }
+      artifacts.push(entry);
+      used += size;
+      last = logicalKey;
+      if (alone) {
+        full = true;
+        break;
+      }
+    }
+  }
+  const more = last !== null && heads.at(-1)?.logicalKey !== last;
+  return response(200, {
+    artifacts,
+    nextCursor: more ? Buffer.from(last, 'utf8').toString('base64url') : null,
+  });
+};
+
+const DETAIL_RESPONSE_WARN_BYTES = 4 * 1024 * 1024;
+
+const handleGetIntent = async ({ event, projectId, intentId, g, response }) => {
+  // GET single — assembled detail DTO. Outputs are deliberately EXCLUDED: they
+  // dominate the payload; the UI fetches them lazily per pane (/outputs).
+  // `outputs: []` keeps the DTO shape stable. Artifact bodies are included
+  // unless the caller asks for `artifactContent=separate` and pages them from
+  // /artifacts instead, which keeps a large intent under the Lambda response
+  // limit. The default stays inline so a client that predates /artifacts never
+  // sees (and saves over) an empty body.
+  const separateContent = event?.queryStringParameters?.artifactContent === 'separate';
   const records = await store.getExecutionRecords(intentId, { includeOutputs: false });
   if (!records.meta || records.meta.projectId !== projectId) {
     return response(404, { error: 'Intent not found' });
@@ -5676,7 +7286,15 @@ const handleGetIntent = async ({ projectId, intentId, g, response }) => {
   const completion = ['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(records.meta.status)
     ? await assessExecutionCompletion({ records, loadPlan: intentMethodology.loadPlan })
     : unitCompletion(records);
-  const artifacts = await fetchArtifacts(g, intentId);
+  // `contentKey` pairs each head with its body from /artifacts: ids can repeat
+  // across lanes, logical keys cannot.
+  const heads = await readArtifactHeads(g, intentId, { withContent: !separateContent });
+  const artifacts = heads.map(({ logicalKey, group, head }) => {
+    const { content, ...rest } = mapArtifactHead(head, group.length - 1);
+    return separateContent
+      ? { ...rest, contentKey: logicalKey }
+      : { ...rest, content, contentKey: logicalKey };
+  });
   const pullRequests = await fetchPullRequests(g, intentId);
   const stagesByInstance = new Map(
     (records.stages ?? []).map((stage) => [stage.stageInstanceId, stage]),
@@ -5691,8 +7309,11 @@ const handleGetIntent = async ({ projectId, intentId, g, response }) => {
   }));
   const answerEvents = await buildGateAnswerEvents(g, gates);
   const priceFor = await getPriceResolver();
-  return response(200, {
-    intent: mapIntent(records.meta),
+  const dto = {
+    intent: mapIntent({
+      ...records.meta,
+      answerAttachments: currentAnswerAttachments(records.meta, records),
+    }),
     stages: records.stages.map((stage) => ({
       ...mapStage(stage),
       // Judged here, on the server's clock, with the rule /repair uses.
@@ -5718,8 +7339,7 @@ const handleGetIntent = async ({ projectId, intentId, g, response }) => {
         timestamp: e.timestamp,
         // A WHITELIST of `detail` fields the timeline renders — never the
         // whole object, which carries verbatim agent text and internal ids.
-        // Today: the dissent round counters, so the feed can say "round 1/2"
-        // instead of an unqualified "Maintained dissent".
+        // Dissent round counters and the document id for a direct preview.
         ...timelineEventDetail(e.detail),
       })),
       ...answerEvents,
@@ -5741,7 +7361,7 @@ const handleGetIntent = async ({ projectId, intentId, g, response }) => {
       // upstreams, violations …). Surfaced so the UI can explain WHY a
       // non-PASS verdict fired — an advisory INCONCLUSIVE still matters even
       // though it did not hold the stage.
-      detail: s.detail ?? null,
+      detail: sensorRunDetail(s.detail),
       timestamp: s.timestamp,
     })),
     artifacts,
@@ -5758,11 +7378,18 @@ const handleGetIntent = async ({ projectId, intentId, g, response }) => {
     // attribute per-unit stage instances. Both null/empty pre-promotion.
     unitCompletion: completion,
     unitPlan: mapUnitPlan(records.unitPlan),
-    delivery: deliveryView(records.meta, currentDelivery(records)),
+    delivery: deliveryView(records.meta, recordedPullRequests(records, pullRequests)),
     units: (records.units ?? []).map(mapUnit),
     unitPrs: (records.unitPrs ?? []).map(mapUnitPr),
     feedbackBatches: (records.feedbackBatches ?? []).map(mapFeedbackBatch),
-  });
+  };
+  // The DTO still grows with the run (events, gates, sensor runs); say so
+  // before it reaches the Lambda response limit and the intent stops opening.
+  const bytes = envelopeBytes(dto);
+  if (bytes > DETAIL_RESPONSE_WARN_BYTES) {
+    logger.warn('Intent detail response is nearing the Lambda response limit', { bytes });
+  }
+  return response(200, dto);
 };
 
 // GET /projects/{projectId}/metrics — usage + cost rolled up across every
@@ -5806,16 +7433,311 @@ const handleProjectMetrics = async ({ projectId, response }) => {
   });
 };
 
-const handleListIntents = async ({ event, projectId, response }) => {
-  // GET list — META rows for the project, newest first.
-  const status = event.queryStringParameters?.status || null;
-  const metas = await store.listProjectExecutions({ projectId, status });
-  return response(200, metas.map(mapIntent));
+const INTENT_LIST_PAGE_SIZE = 50;
+
+const decodeIntentListToken = (token) => {
+  try {
+    const cursor = JSON.parse(Buffer.from(token, 'base64url').toString());
+    if (cursor && typeof cursor === 'object' && !Array.isArray(cursor)) return cursor;
+  } catch {
+    // Reported below as an invalid token.
+  }
+  return null;
 };
 
-const handleCreateIntent = async ({ event, body, projectId, sub, g, response }) => {
+const handleListIntents = async ({ event, projectId, response }) => {
+  // GET list — META rows for the project, in GSI1 order (grouped by status).
+  const query = event.queryStringParameters ?? {};
+  const status = query.status || null;
+  // Without paged=1 the response stays the first 100 rows as a bare array,
+  // for clients deployed before the paged contract.
+  if (query.paged !== '1') {
+    const metas = await store.listProjectExecutions({ projectId, status });
+    return response(200, metas.map(mapIntent));
+  }
+  let cursor;
+  if (query.nextToken) {
+    cursor = decodeIntentListToken(query.nextToken);
+    if (!cursor) return response(400, { error: 'Invalid continuation token' });
+  }
+  let page;
+  try {
+    page = await store.listProjectExecutionsPage({
+      projectId,
+      status,
+      limit: INTENT_LIST_PAGE_SIZE,
+      cursor,
+    });
+  } catch (err) {
+    if (err.statusCode === 400) return response(400, { error: 'Invalid continuation token' });
+    throw err;
+  }
+  return response(200, {
+    items: page.items.map(mapIntent),
+    nextToken: page.cursor ? Buffer.from(JSON.stringify(page.cursor)).toString('base64url') : null,
+  });
+};
+
+const validateAdminReleaseTest = (event, data) => {
+  const requested = data.methodologyReleaseTest;
+  if (requested === undefined || requested === false) return { enabled: false };
+  if (typeof requested !== 'boolean') {
+    return {
+      error: {
+        status: 400,
+        body: {
+          error: 'methodologyReleaseTest must be a boolean',
+          code: 'release_selection_invalid',
+        },
+      },
+    };
+  }
+  const denied = requirePlatformAdmin(event);
+  if (denied) {
+    return {
+      error: { status: denied.statusCode, body: { error: denied.error, code: denied.code } },
+    };
+  }
+  if (typeof data.methodologyReleaseId !== 'string' || !data.methodologyReleaseId) {
+    return {
+      error: {
+        status: 400,
+        body: {
+          error: 'A version test requires an explicit release',
+          code: 'release_selection_invalid',
+        },
+      },
+    };
+  }
+  return { enabled: true };
+};
+
+const resolveIntentRelease = async ({ requestedReleaseId, forAdminTest }) => {
+  const pinningEnabled = AIDLC_RELEASE_PINNING() === 'on';
+  if (requestedReleaseId && !pinningEnabled) {
+    return {
+      error: {
+        error: 'Per-intent AI-DLC release selection is disabled',
+        code: 'release_selection_disabled',
+      },
+    };
+  }
+  if (!pinningEnabled) return { release: null };
+
+  try {
+    return {
+      release: await resolveSelectableRelease({
+        ddb,
+        tableName: BLOCKS_TABLE(),
+        releaseId: requestedReleaseId,
+        forAdminTest,
+      }),
+    };
+  } catch (error) {
+    if (isReleaseRegistryError(error)) {
+      return { error: { error: error.message, code: error.code } };
+    }
+    throw error;
+  }
+};
+
+// Branch of a new intent: the caller's override wins; otherwise a readable
+// slug from the title/prompt, de-duplicated against the project's existing
+// intents (best-effort — the listing is capped, and a stale duplicate only
+// means two intents share a branch name candidate, not data corruption).
+const resolveNewIntentBranch = async ({ data, projectId, intentId }) => {
+  if (data.branch) return data.branch;
+  const existing = await store.listProjectExecutions({ projectId, limit: 1000 });
+  const taken = new Set(existing.map((m) => m.branch).filter(Boolean));
+  return branchForIntent({ title: data.title, prompt: data.prompt, intentId, taken });
+};
+
+// The environment snapshot a new intent keeps for its whole lifetime. Returns
+// `{ environment }`, or `{ error }` (a 409 body) when the space's environment
+// cannot be resolved.
+const resolveNewIntentEnvironment = async (cfg) => {
+  try {
+    return {
+      environment: await resolveEnvironmentSnapshot({
+        ddb,
+        tableName: process.env.ENVIRONMENT_REGISTRY_TABLE,
+        environmentId: cfg.environmentId,
+        fallback: {
+          revisionId: `core-${process.env.CORE_RUNTIME_VERSION || '1'}`,
+          runtimeArn: AGENTCORE_RUNTIME_ARN(),
+          runtimeVersion: process.env.CORE_RUNTIME_VERSION || '1',
+          imageDigest: process.env.CORE_IMAGE_DIGEST || null,
+          compatibilityVersion: process.env.RUNTIME_COMPATIBILITY_VERSION || '1',
+          verification: { status: 'PASSED', source: 'core-runtime' },
+        },
+      }),
+    };
+  } catch (error) {
+    if (isEnvironmentResolutionError(error)) {
+      return { error: { error: error.message, code: error.code } };
+    }
+    throw error;
+  }
+};
+
+// The PR strategy a new intent keeps: the space's override over the platform
+// default. Returns `{ prStrategy }`, or `{ error }` (a 409 body) when one of the
+// space's providers cannot honour it, so the refusal comes before the execution
+// exists rather than at its first unit delivery.
+const resolveNewIntentPrStrategy = async (cfg) => {
+  const prStrategy = effectivePrStrategy(await fetchPlatformPrStrategy(), cfg.prStrategy);
+  try {
+    assertPrStrategySupported(
+      prStrategy,
+      (cfg.repos ?? []).map((repo) => sharedRepoProvider(repo, cfg.gitProvider, cfg.repoProviders)),
+    );
+  } catch (error) {
+    if (error.code !== 'PR_STRATEGY_UNSUPPORTED') throw error;
+    return { error: { error: error.message, code: error.code } };
+  }
+  return { prStrategy };
+};
+
+// The repositories of a native draft: every repository of the space, with the
+// member's primary one first. The primary repository holds AI-DLC's framework
+// files and records, so a space without a repository cannot hold a native
+// intent, and a space with several needs the member's pick.
+const resolveNativeRepositories = (requestedPrimary, spaceRepos) => {
+  const repos = spaceRepos ?? [];
+  if (repos.length === 0) {
+    return {
+      error: {
+        error: 'A native intent needs a repository — add one to the space first',
+        code: 'native_repository_required',
+      },
+    };
+  }
+  if (requestedPrimary === undefined || requestedPrimary === null) {
+    if (repos.length > 1) {
+      return {
+        error: {
+          error: 'primaryRepo is required when the space has several repositories',
+          code: 'primary_repo_required',
+          repos,
+        },
+      };
+    }
+    return { primaryRepo: repos[0], repos };
+  }
+  if (!repos.includes(requestedPrimary)) {
+    return {
+      error: {
+        error: 'primaryRepo must be one of the repositories of this space',
+        code: 'primary_repo_invalid',
+        repos,
+      },
+    };
+  }
+  return {
+    primaryRepo: requestedPrimary,
+    repos: [requestedPrimary, ...repos.filter((repo) => repo !== requestedPrimary)],
+  };
+};
+
+// Create a native DRAFT (`engine: "native"`, shared/native-execution.js). It
+// has no workflow, scope, release or stage plan: AI-DLC itself decides what
+// runs. Everything else a platform draft snapshots from the space is
+// snapshotted here too, so later space edits do not retarget the intent.
+const handleCreateNativeIntent = async ({ data, projectId, sub, g, response }) => {
+  // The flag is checked before the request is looked at any further, so a
+  // deployment with native execution off answers every native create the same
+  // way and writes nothing.
+  const nativeExecution = await readNativeExecution(ssm, AGENT_SETTINGS_SSM_PREFIX(), {
+    onError: (error) =>
+      logger.warn('native-execution flag could not be read; treating it as disabled', {
+        error: error?.name,
+      }),
+  });
+  if (nativeExecution !== 'enabled') {
+    return response(409, {
+      error: 'Native execution is disabled',
+      code: 'native_execution_disabled',
+    });
+  }
+  const unsupported = nativeUnsupportedInputError(data);
+  if (unsupported) return response(400, unsupported);
+  if (!data.title && !data.prompt) {
+    return response(400, { error: 'title or prompt is required' });
+  }
+  const cfg = await fetchProjectConfig(g, projectId);
+  if (!cfg) {
+    return response(400, { error: 'Project is not a v2 project' });
+  }
+  const repositories = resolveNativeRepositories(data.primaryRepo, cfg.repos);
+  if (repositories.error) return response(400, repositories.error);
+  const { value: baseBranches, error: baseBranchesError } = validateBaseBranches(
+    data.baseBranches,
+    repositories.repos,
+  );
+  if (baseBranchesError) {
+    return response(400, { error: baseBranchesError });
+  }
+  const branchError = newIntentBranchError(data);
+  if (branchError) return response(400, branchError);
+  const source = normalizeSource(data.source, cfg.trackers);
+  const newIntentId = randomUUID();
+  const branch = await resolveNewIntentBranch({ data, projectId, intentId: newIntentId });
+  const resolvedEnvironment = await resolveNewIntentEnvironment(cfg);
+  if (resolvedEnvironment.error) return response(409, resolvedEnvironment.error);
+  // A native intent delivers by this strategy as a platform intent does, so
+  // it is refused here on the same terms.
+  const resolvedPrStrategy = await resolveNewIntentPrStrategy(cfg);
+  if (resolvedPrStrategy.error) return response(409, resolvedPrStrategy.error);
+  const meta = await store.createExecution({
+    executionId: newIntentId,
+    projectId,
+    intentId: newIntentId,
+    status: 'DRAFT',
+    engine: NATIVE_ENGINE,
+    workflowId: null,
+    workflowVersion: null,
+    startedBy: sub,
+    title: data.title || null,
+    prompt: data.prompt || null,
+    branch,
+    baseBranch: data.baseBranch || cfg.baseBranch,
+    baseBranches,
+    repos: repositories.repos,
+    repoProviders: cfg.repoProviders,
+    primaryRepo: repositories.primaryRepo,
+    gitProvider: cfg.gitProvider,
+    cliModels: cfg.cliModels,
+    tierModels: cfg.tierModels,
+    mcpServersByTier: cfg.mcpServersByTier,
+    customRules: cfg.customRules,
+    conversationLanguage: cfg.conversationLanguage,
+    environment: resolvedEnvironment.environment,
+    deriveEnrichment: await fetchDeriveEnrichment(),
+    parkReleaseSeconds: cfg.parkReleaseSeconds,
+    maxParallelUnits: cfg.maxParallelUnits,
+    prStrategy: resolvedPrStrategy.prStrategy,
+    laneSyncPolicy: effectiveLaneSyncPolicy(
+      await fetchPlatformLaneSyncPolicy(),
+      cfg.laneSyncPolicy,
+    ),
+    source,
+  });
+  return response(201, mapIntent(meta));
+};
+
+const handleCreateIntent = async ({ event, body, projectId, sub, g, response, role }) => {
   // Create a DRAFT intent (no Neptune anchor yet — init-ws makes it at Start).
   const data = body ? JSON.parse(body) : {};
+  // A request without `engine` is a platform intent and runs the code below
+  // exactly as before native execution existed.
+  const engine = normalizeEngine(data.engine);
+  if (engine.error) return response(400, engine.error);
+  if (engine.value === NATIVE_ENGINE) {
+    return handleCreateNativeIntent({ data, projectId, sub, g, response });
+  }
+  const releaseTest = validateAdminReleaseTest(event, data);
+  if (releaseTest.error) return response(releaseTest.error.status, releaseTest.error.body);
+  const methodologyReleaseTest = releaseTest.enabled;
   if (!data.title && !data.prompt) {
     return response(400, { error: 'title or prompt is required' });
   }
@@ -5902,30 +7824,15 @@ const handleCreateIntent = async ({ event, body, projectId, sub, g, response }) 
   // has, so it is stored as no grant and accepted on any release.
   const requestedAutonomyMode =
     data.constructionGateAutonomy === 'autonomous' ? 'autonomous' : null;
-  if (requestedReleaseId && AIDLC_RELEASE_PINNING() !== 'on') {
-    return response(400, {
-      error: 'Per-intent AI-DLC release selection is disabled',
-      code: 'release_selection_disabled',
-    });
-  }
-  let selectedRelease = null;
-  if (AIDLC_RELEASE_PINNING() === 'on') {
-    try {
-      // A null id falls back to the stable channel; an unset stable channel
-      // returns null, which keeps today's derive-the-pin-from-the-ref path.
-      selectedRelease = await resolveSelectableRelease({
-        ddb,
-        tableName: BLOCKS_TABLE(),
-        releaseId: requestedReleaseId,
-      });
-    } catch (error) {
-      // Never substitute a different release than the one requested.
-      if (isReleaseRegistryError(error)) {
-        return response(400, { error: error.message, code: error.code });
-      }
-      throw error;
-    }
-  }
+  if (requestedAutonomyMode && role !== 'owner') throw stageForbidden();
+  // A null id follows the stable channel; if pinning is off, the legacy path
+  // remains unchanged and no registry lookup occurs.
+  const releaseSelection = await resolveIntentRelease({
+    requestedReleaseId,
+    forAdminTest: methodologyReleaseTest,
+  });
+  if (releaseSelection.error) return response(400, releaseSelection.error);
+  const selectedRelease = releaseSelection.release;
   let selectedReleasePin = selectedRelease ? releasePinFromRecord(selectedRelease) : null;
   // Allowed, but loud: the intent pins a closure an older importer produced,
   // so it misses every field later mappers learned until an admin upgrades
@@ -6402,58 +8309,24 @@ const handleCreateIntent = async ({ event, body, projectId, sub, g, response }) 
   if (baseBranchesError) {
     return response(400, { error: baseBranchesError });
   }
+  const branchError = newIntentBranchError(data);
+  if (branchError) return response(400, branchError);
+  const { value: sparseCheckout, error: sparseCheckoutError } = validateSparseCheckout(
+    data.sparseCheckout,
+    cfg.repos,
+  );
+  if (sparseCheckoutError) return response(400, { error: sparseCheckoutError });
   // Optional provenance — when the intent is kicked off from a tracker
   // issue, record which one. The imported text rides in `prompt`; this is
   // only the back-link. Validated against the project's actual bindings.
   const source = normalizeSource(data.source, cfg.trackers);
-  // Branch: caller override wins; otherwise derive a readable slug from
-  // the title/prompt, de-duplicated against the project's existing intents
-  // (best-effort — the listing is capped, and a stale duplicate only means
-  // two intents share a branch name candidate, not data corruption).
-  let branch = data.branch || null;
-  if (!branch) {
-    const existing = await store.listProjectExecutions({ projectId, limit: 1000 });
-    const taken = new Set(existing.map((m) => m.branch).filter(Boolean));
-    branch = branchForIntent({
-      title: data.title,
-      prompt: data.prompt,
-      intentId: newIntentId,
-      taken,
-    });
-  }
-  let environment;
-  try {
-    environment = await resolveEnvironmentSnapshot({
-      ddb,
-      tableName: process.env.ENVIRONMENT_REGISTRY_TABLE,
-      environmentId: cfg.environmentId,
-      fallback: {
-        revisionId: `core-${process.env.CORE_RUNTIME_VERSION || '1'}`,
-        runtimeArn: AGENTCORE_RUNTIME_ARN(),
-        runtimeVersion: process.env.CORE_RUNTIME_VERSION || '1',
-        imageDigest: process.env.CORE_IMAGE_DIGEST || null,
-        compatibilityVersion: process.env.RUNTIME_COMPATIBILITY_VERSION || '1',
-        verification: { status: 'PASSED', source: 'core-runtime' },
-      },
-    });
-  } catch (error) {
-    if (isEnvironmentResolutionError(error)) {
-      return response(409, { error: error.message, code: error.code });
-    }
-    throw error;
-  }
-  // Refuse a strategy the space's providers cannot honour now, before the
-  // execution exists, rather than failing its first unit lane later.
-  const prStrategy = effectivePrStrategy(await fetchPlatformPrStrategy(), cfg.prStrategy);
-  try {
-    assertPrStrategySupported(
-      prStrategy,
-      (cfg.repos ?? []).map((repo) => sharedRepoProvider(repo, cfg.gitProvider, cfg.repoProviders)),
-    );
-  } catch (error) {
-    if (error.code !== 'PR_STRATEGY_UNSUPPORTED') throw error;
-    return response(409, { error: error.message, code: error.code });
-  }
+  const branch = await resolveNewIntentBranch({ data, projectId, intentId: newIntentId });
+  const resolvedEnvironment = await resolveNewIntentEnvironment(cfg);
+  if (resolvedEnvironment.error) return response(409, resolvedEnvironment.error);
+  const { environment } = resolvedEnvironment;
+  const resolvedPrStrategy = await resolveNewIntentPrStrategy(cfg);
+  if (resolvedPrStrategy.error) return response(409, resolvedPrStrategy.error);
+  const { prStrategy } = resolvedPrStrategy;
   // Refuse the grant the resolved methodology cannot honour, before the
   // execution exists. An unpinned intent, or a release whose closure ships no
   // construction protocol, has no authored autonomy to reproduce — accepting
@@ -6479,6 +8352,7 @@ const handleCreateIntent = async ({ event, body, projectId, sub, g, response }) 
     aidlcRepoRef,
     methodologyPins,
     methodologyRelease,
+    ...(methodologyReleaseTest ? { methodologyReleaseTest: true } : {}),
     scope,
     startedBy: sub,
     title: data.title || null,
@@ -6486,6 +8360,7 @@ const handleCreateIntent = async ({ event, body, projectId, sub, g, response }) 
     branch,
     baseBranch: data.baseBranch || cfg.baseBranch,
     baseBranches,
+    sparseCheckout,
     repos: cfg.repos,
     repoProviders: cfg.repoProviders,
     gitProvider: cfg.gitProvider,
@@ -6494,11 +8369,16 @@ const handleCreateIntent = async ({ event, body, projectId, sub, g, response }) 
     mcpServersByTier: cfg.mcpServersByTier,
     ...(cfg.awsTestInfrastructure ? { awsTestInfrastructure: cfg.awsTestInfrastructure } : {}),
     customRules: cfg.customRules,
+    conversationLanguage: cfg.conversationLanguage,
     environment,
     deriveEnrichment: await fetchDeriveEnrichment(),
     parkReleaseSeconds: cfg.parkReleaseSeconds,
     maxParallelUnits: cfg.maxParallelUnits,
     prStrategy,
+    laneSyncPolicy: effectiveLaneSyncPolicy(
+      await fetchPlatformLaneSyncPolicy(),
+      cfg.laneSyncPolicy,
+    ),
     constructionGateAutonomy: requestedAutonomyMode,
     constructionGateAutonomyGrant: requestedAutonomyMode
       ? {
@@ -6556,13 +8436,17 @@ export const handler = async (event, context) => {
     return { ok: true };
   }
   if (event?.action === 'repair-durable-executions') {
-    return runDurableExecutionWatchdog(event);
+    return runDurableExecutionWatchdog({
+      ...event,
+      budgetMs: sweepBudgetMs(context, 0.8, MANUAL_REPAIR_BUDGET_CAP_MS),
+      trigger: 'manual',
+    });
   }
   if (
     event?.action === 'reconcile-provider-state' ||
     (event?.source === 'aws.events' && event?.['detail-type'] === 'Scheduled Event')
   ) {
-    return runScheduledMaintenance(event);
+    return runScheduledMaintenance(event, context);
   }
   if (event.httpMethod === 'OPTIONS') return response(200, {});
 
@@ -6599,18 +8483,38 @@ export const handler = async (event, context) => {
       );
     }
 
+    if (event.action === 'realtime-permissions' && !event.requestContext && !event.httpMethod)
+      return await stageDocumentPermissions(g, event);
     const auth = await authorize(g, projectId, sub, response);
     if (auth.res) return auth.res;
+    // Token issuance is a read capability; every other non-GET route mutates
+    // intent state or invokes an agent (including workspace export).
+    if (
+      httpMethod !== 'GET' &&
+      !(httpMethod === 'POST' && path?.endsWith('/realtime-token')) &&
+      !spacePermissions(auth.role).write
+    ) {
+      return response(403, VIEWER_DENIED);
+    }
     if (
       intentId &&
       (httpMethod === 'DELETE' ||
-        (httpMethod === 'POST' && /\/(rewind|recompose|cancel|repair)$/.test(path ?? '')))
+        (httpMethod === 'POST' && /\/(start|rewind|recompose|cancel|repair)$/.test(path ?? '')))
     ) {
       const current = await store.getExecution(intentId, { consistentRead: true });
-      if (current?.projectId === projectId && Date.parse(current.deliveryLeaseUntil) > Date.now()) {
+      const held = (until) => current?.projectId === projectId && Date.parse(until) > Date.now();
+      if (!path?.endsWith('/start') && held(current?.deliveryLeaseUntil)) {
         return response(409, {
           error: 'Delivery is in progress. Wait for it to finish before changing this execution.',
           code: 'delivery_in_progress',
+        });
+      }
+      // The ended run's unused-branch cleanup holds it (store claimBranchCleanup):
+      // a relaunch now could have a branch it re-created deleted.
+      if (held(current?.branchCleanupLeaseUntil)) {
+        return response(409, {
+          error: "The run's unused branches are being cleaned up. Try again in a moment.",
+          code: 'branch_cleanup_in_progress',
         });
       }
     }
@@ -6700,11 +8604,28 @@ export const handler = async (event, context) => {
     }
 
     if (intentId && editId && httpMethod === 'POST' && path?.endsWith('/decision')) {
-      return await handleQuorumEditDecision({ event, body, projectId, intentId, editId, response });
+      return await handleQuorumEditDecision({
+        event,
+        body,
+        projectId,
+        intentId,
+        editId,
+        g,
+        response,
+      });
     }
 
     if (intentId && humanTaskId && httpMethod === 'POST' && path?.endsWith('/answer')) {
-      return await handleGateAnswer({ event, body, projectId, intentId, humanTaskId, g, response });
+      return await handleGateAnswer({
+        event,
+        body,
+        projectId,
+        intentId,
+        humanTaskId,
+        g,
+        role: auth.role,
+        response,
+      });
     }
 
     if (intentId && !humanTaskId && httpMethod === 'POST' && path?.endsWith('/resume')) {
@@ -6712,15 +8633,33 @@ export const handler = async (event, context) => {
     }
 
     if (intentId && humanTaskId && httpMethod === 'POST' && path?.endsWith('/revise')) {
-      return await handleGateRevise({ event, body, projectId, intentId, humanTaskId, g, response });
+      return await handleGateRevise({
+        event,
+        body,
+        projectId,
+        intentId,
+        humanTaskId,
+        role: auth.role,
+        g,
+        response,
+      });
     }
 
     if (intentId && httpMethod === 'POST' && path?.endsWith('/start')) {
-      return await handleStartIntent({ event, body, projectId, intentId, sub, g, response });
+      return await handleStartIntent({
+        event,
+        body,
+        projectId,
+        intentId,
+        sub,
+        g,
+        response,
+        role: auth.role,
+      });
     }
 
     if (intentId && httpMethod === 'POST' && path?.endsWith('/cancel')) {
-      return await handleCancelIntent({ event, projectId, intentId, response });
+      return await handleCancelIntent({ event, projectId, intentId, response, role: auth.role });
     }
 
     if (intentId && httpMethod === 'POST' && path?.endsWith('/compose-report-upload')) {
@@ -6739,15 +8678,31 @@ export const handler = async (event, context) => {
     }
 
     if (intentId && httpMethod === 'POST' && path?.endsWith('/attachments/upload')) {
-      return await handleAttachmentUpload({ body, projectId, intentId, sub, response });
+      return await handleAttachmentUpload({
+        event,
+        body,
+        projectId,
+        intentId,
+        sub,
+        role: auth.role,
+        response,
+      });
     }
 
     if (intentId && httpMethod === 'GET' && path?.endsWith('/attachments')) {
-      return await handleListAttachments({ projectId, intentId, response });
+      return await handleListAttachments({ event, projectId, intentId, sub, response });
     }
 
     if (intentId && httpMethod === 'DELETE' && path?.match(/\/attachments\/[^/]+$/)) {
-      return await handleDeleteAttachment({ event, path, projectId, intentId, response });
+      return await handleDeleteAttachment({
+        event,
+        path,
+        projectId,
+        intentId,
+        sub,
+        role: auth.role,
+        response,
+      });
     }
 
     if (intentId && httpMethod === 'POST' && path?.endsWith('/compose')) {
@@ -6779,19 +8734,35 @@ export const handler = async (event, context) => {
     }
 
     if (intentId && httpMethod === 'POST' && path?.endsWith('/delivery')) {
-      return await handleRetryDelivery({ body, projectId, intentId, sub, auth, response });
+      return await handleRetryDelivery({ g, body, projectId, intentId, sub, response });
     }
 
     if (intentId && httpMethod === 'POST' && path?.endsWith('/repair')) {
-      return await handleRepairIntent({ event, projectId, intentId, auth, g, response });
+      return await handleRepairIntent({ event, projectId, intentId, g, response, role: auth.role });
     }
 
     if (intentId && httpMethod === 'POST' && path?.endsWith('/rewind')) {
-      return await handleRewindIntent({ event, body, projectId, intentId, g, response });
+      return await handleRewindIntent({
+        event,
+        body,
+        projectId,
+        intentId,
+        g,
+        response,
+        role: auth.role,
+      });
     }
 
     if (intentId && httpMethod === 'POST' && path?.endsWith('/recompose')) {
-      return await handleRecomposeIntent({ event, body, projectId, intentId, g, response });
+      return await handleRecomposeIntent({
+        event,
+        body,
+        projectId,
+        intentId,
+        g,
+        response,
+        role: auth.role,
+      });
     }
 
     if (intentId && httpMethod === 'GET') {
@@ -6807,7 +8778,10 @@ export const handler = async (event, context) => {
       if (path?.endsWith('/outputs')) {
         return await handleIntentOutputs({ event, projectId, intentId, response });
       }
-      return await handleGetIntent({ projectId, intentId, g, response });
+      if (path?.endsWith('/artifacts')) {
+        return await handleIntentArtifactContents({ event, projectId, intentId, g, response });
+      }
+      return await handleGetIntent({ event, projectId, intentId, g, response });
     }
 
     if (httpMethod === 'GET' && !intentId && path?.endsWith('/intents/metrics')) {
@@ -6819,11 +8793,21 @@ export const handler = async (event, context) => {
     }
 
     if (httpMethod === 'POST') {
-      return await handleCreateIntent({ event, body, projectId, sub, g, response });
+      return await handleCreateIntent({
+        event,
+        body,
+        projectId,
+        sub,
+        g,
+        response,
+        role: auth.role,
+      });
     }
 
     return response(405, { error: 'Method not allowed' });
   } catch (error) {
+    if (error?.code === 'STAGE_PERMISSION_DENIED')
+      return response(403, { error: error.message, code: error.code });
     if (error?.code === 'YJS_CLEANUP_PENDING')
       return response(409, {
         error: 'Collaboration cleanup is in progress. Retry deletion shortly.',
@@ -7033,6 +9017,13 @@ const repairExpiredDurableExecution = async ({
   summary = 'Durable execution expired while the intent was waiting',
   failureReason = 'durable_callback_expired',
 }) => {
+  // The durable run is already gone. Retire its grants first, conditional on
+  // that run still owning the execution (a relaunch's grants are never
+  // retired); a failed write throws before the status changes, so the intent
+  // stays active and the watchdog tries again on its next lap.
+  await retireExecutionGrants(executionId, failureReason, {
+    ifOrchestratorRunId: meta?.orchestratorRunId ?? null,
+  });
   const updated = await store.updateExecution({
     executionId,
     projectId,
@@ -7053,20 +9044,184 @@ const repairExpiredDurableExecution = async ({
       summary,
     })
     .catch((err) => logger.error('Durable expiry event append failed', err));
+  await cleanUpUnusedIntentBranches({ ...meta, ...updated, executionId });
   return updated;
 };
 
-const runDurableExecutionWatchdog = async ({ candidates: injectedCandidates = null } = {}) => {
-  const nowIso = new Date().toISOString();
-  const candidates =
-    injectedCandidates ??
-    (await store.listActiveExecutions({
-      limit: Number(process.env.DURABLE_WATCHDOG_LIMIT || 100),
-    }));
-  const out = { checked: candidates.length, repaired: 0, skipped: 0, errors: [] };
+const WATCHDOG_BUDGET_CAP_MS = 20_000;
+const PR_WAIT_RECONCILER_BUDGET_CAP_MS = 30_000;
+const MANUAL_REPAIR_BUDGET_CAP_MS = 50_000;
+
+// A page is read whole into memory (an active-index row carries the full
+// execution header), so an operator override is capped.
+const MAX_SWEEP_PAGE_SIZE = 500;
+
+const pageSizeFromEnv = (value) => {
+  const size = Number(value);
+  return Number.isInteger(size) && size > 0 ? Math.min(size, MAX_SWEEP_PAGE_SIZE) : 100;
+};
+
+// Time a sweep may spend on its rows: `share` of what is left of the
+// invocation, and never more than `capMs`. The caps keep every sweep inside the
+// one-minute schedule interval, so the next tick does not claim the next page
+// while this one is still working through its own.
+const sweepBudgetMs = (context, share, capMs) => {
+  const remaining = context?.getRemainingTimeInMillis?.();
+  return Math.min(capMs, Math.floor((Number.isFinite(remaining) ? remaining : 60_000) * share));
+};
+
+const SWEEP_BUDGET_EXHAUSTED = 'SWEEP_BUDGET_EXHAUSTED';
+
+// A sweep's remote read, bounded by the sweep deadline, so one slow provider
+// call cannot hold the tick past its budget. The call is left to settle on its
+// own; its late result is ignored.
+const beforeDeadline = (promise, deadline) => {
+  let timer;
+  const exhausted = new Promise((_, reject) => {
+    timer = setTimeout(
+      () =>
+        reject(
+          Object.assign(new Error('Sweep time budget ran out during a provider call'), {
+            code: SWEEP_BUDGET_EXHAUSTED,
+          }),
+        ),
+      Math.max(0, deadline - Date.now()),
+    );
+  });
+  promise.catch(() => {});
+  return Promise.race([promise, exhausted]).finally(() => clearTimeout(timer));
+};
+
+// A row whose provider call ran past the deadline goes back to the next tick
+// with the rest of the page, unless it was the first row of this tick: a call
+// that never answers would then hold the lap on that row forever, so it is
+// reported as an error and the lap moves past it.
+const deferRowAtDeadline = (error, previous) =>
+  error?.code === SWEEP_BUDGET_EXHAUSTED && previous !== null;
+
+// A warning, so a provider that hangs stands apart from a budget too small for
+// one call (which would skip the first row of every tick).
+const warnRowSkippedAtDeadline = (sweep, executionId) =>
+  logger.warn('Sweep moved past a row whose provider call outlasted the budget', {
+    sweep,
+    executionId,
+  });
+
+// A scheduled sweep checks the next page of its sparse GSI3 partition, not the
+// first page every time: the durable cursor survives between ticks and wraps
+// at the end, so every row is reached within ceil(rows / page) ticks however
+// many there are. The page is claimed (the cursor moved past it, conditional
+// on the version just read) before any row is touched, so an overlapping tick
+// takes the next page or nothing. Null when another tick claimed first.
+// A claimed page is checked at most once per lap: if the invocation dies after
+// the claim, its rows wait for the next lap.
+const claimSweepPage = async ({ sweep, list, limit, nowIso }) => {
+  const cursor = await store.getMaintenanceCursor(sweep);
+  if (cursor.invalid) {
+    logger.error('Maintenance cursor was invalid; starting a new lap', { sweep });
+  }
+  let after = cursor.after;
+  let rows = await list({ limit, after });
+  // An empty page after a full last page: the previous lap ended there.
+  let previousLapStartedAt = null;
+  if (rows.length === 0 && after) {
+    previousLapStartedAt = cursor.lapStartedAt;
+    after = null;
+    rows = await list({ limit, after });
+  }
+  const lapStartedAt = after ? (cursor.lapStartedAt ?? nowIso) : nowIso;
+  const next = rows.length < limit ? null : (rows.at(-1)?.GSI3SK ?? null);
+  const claimed = await store.moveMaintenanceCursor({
+    sweep,
+    after: next,
+    version: cursor.version,
+    lapStartedAt,
+    replaceInvalid: cursor.invalid === true,
+  });
+  if (!claimed) return null;
+  return {
+    rows,
+    after,
+    lapStartedAt,
+    lapCompleted: next === null,
+    previousLapStartedAt,
+    version: cursor.version + 1,
+  };
+};
+
+// Rows of a claimed page left unchecked when the budget ran out go back to the
+// next tick: the cursor returns to the last checked row, unless another tick
+// already moved it (then they wait for the next lap).
+const releaseSweepRemainder = async ({ sweep, claim, lastChecked }) =>
+  store
+    .moveMaintenanceCursor({
+      sweep,
+      after: lastChecked?.GSI3SK ?? claim.after,
+      version: claim.version,
+      lapStartedAt: claim.lapStartedAt,
+    })
+    .catch((error) => logger.error(`Maintenance cursor release failed (${sweep})`, error));
+
+// The lap that ended in this tick: this page reached the end of the partition,
+// or the tick wrapped after a full last page.
+const endedLapStartedAt = (claim, deferred) => {
+  if (claim?.lapCompleted && !deferred) return claim.lapStartedAt;
+  return claim?.previousLapStartedAt ?? null;
+};
+
+// Logs one line per sweep and returns the progress fields the caller adds to
+// its result. `lapAgeMs` grows every tick of an unfinished lap, so a stuck lap
+// shows up before it ends; `trigger` tells a manual repair from the schedule.
+const reportSweep = ({ sweep, trigger, out, claim, deferred, startedMs, nowIso }) => {
+  const endedLap = endedLapStartedAt(claim, deferred);
+  const progress = {
+    deferred,
+    contended: claim === null,
+    lapCompleted: Boolean(endedLap),
+  };
+  logger.info('Scheduled maintenance sweep', {
+    sweep,
+    trigger,
+    ...out,
+    errors: out.errors.length,
+    ...progress,
+    elapsedMs: Date.now() - startedMs,
+    ...(claim ? { lapAgeMs: Date.parse(nowIso) - Date.parse(claim.lapStartedAt) } : {}),
+    ...(endedLap ? { lapMs: Date.parse(nowIso) - Date.parse(endedLap) } : {}),
+  });
+  return progress;
+};
+
+const runDurableExecutionWatchdog = async ({
+  candidates: injectedCandidates = null,
+  budgetMs = 60_000,
+  trigger = 'manual',
+} = {}) => {
+  const startedMs = Date.now();
+  const deadline = startedMs + budgetMs;
+  const nowIso = new Date(startedMs).toISOString();
+  const sweep = 'durable-watchdog';
+  const claim = injectedCandidates
+    ? null
+    : await claimSweepPage({
+        sweep,
+        list: store.listActiveExecutions,
+        limit: pageSizeFromEnv(process.env.DURABLE_WATCHDOG_LIMIT),
+        nowIso,
+      });
+  const candidates = injectedCandidates ?? claim?.rows ?? [];
+  const out = { checked: 0, repaired: 0, skipped: 0, errors: [] };
+  let lastChecked = null;
   for (const meta of candidates) {
+    if (Date.now() >= deadline) break;
+    out.checked += 1;
+    const previous = lastChecked;
+    lastChecked = meta;
     try {
-      const durableStatus = await lookupDurableExecutionStatus(meta).catch((err) => {
+      const durableStatus = await beforeDeadline(
+        lookupDurableExecutionStatus(meta),
+        deadline,
+      ).catch((err) => {
         if (err?.name === 'ResourceNotFoundException') return 'NOT_FOUND';
         throw err;
       });
@@ -7107,10 +9262,25 @@ const runDurableExecutionWatchdog = async ({ candidates: injectedCandidates = nu
         out.skipped += 1;
         continue;
       }
+      if (deferRowAtDeadline(err, previous)) {
+        out.checked -= 1;
+        lastChecked = previous;
+        break;
+      }
       out.errors.push({ executionId: meta.executionId, error: err?.message ?? String(err) });
+      if (err?.code === SWEEP_BUDGET_EXHAUSTED) {
+        warnRowSkippedAtDeadline(sweep, meta.executionId);
+        break;
+      }
     }
   }
-  return out;
+  const deferred = candidates.length - out.checked;
+  if (claim && deferred > 0) await releaseSweepRemainder({ sweep, claim, lastChecked });
+  if (injectedCandidates) return out;
+  return {
+    ...out,
+    ...reportSweep({ sweep, trigger, out, claim, deferred, startedMs, nowIso }),
+  };
 };
 
 const normalizePrSnapshot = (pr, status) => ({
@@ -7133,21 +9303,38 @@ const providerTransitionFor = (before, after) => {
   return null;
 };
 
-const runPrWaitReconciler = async ({ waits: injectedWaits = null } = {}) => {
-  const waits =
-    injectedWaits ??
-    (await store.listUnitPrWaits({
-      limit: Number(process.env.PR_WAIT_RECONCILER_LIMIT || 100),
-    }));
+const runPrWaitReconciler = async ({
+  waits: injectedWaits = null,
+  budgetMs = 40_000,
+  trigger = 'manual',
+} = {}) => {
+  const startedMs = Date.now();
+  const deadline = startedMs + budgetMs;
+  const nowIso = new Date(startedMs).toISOString();
+  const sweep = 'pr-wait-reconciler';
+  const claim = injectedWaits
+    ? null
+    : await claimSweepPage({
+        sweep,
+        list: store.listUnitPrWaits,
+        limit: pageSizeFromEnv(process.env.PR_WAIT_RECONCILER_LIMIT),
+        nowIso,
+      });
+  const waits = injectedWaits ?? claim?.rows ?? [];
   const out = {
-    checked: waits.length,
+    checked: 0,
     woken: 0,
     unchanged: 0,
     stale: 0,
     duplicates: 0,
     errors: [],
   };
+  let lastChecked = null;
   for (const wait of waits) {
+    if (Date.now() >= deadline) break;
+    out.checked += 1;
+    const previous = lastChecked;
+    lastChecked = wait;
     try {
       const meta = await store.getExecution(wait.executionId);
       if (
@@ -7194,13 +9381,16 @@ const runPrWaitReconciler = async ({ waits: injectedWaits = null } = {}) => {
         for (const pr of prs) {
           const provider =
             pr.provider || meta.repoProviders?.[pr.repository] || meta.gitProvider || 'github';
-          const status = await sourceControlOperation({
-            projectId: meta.projectId,
-            provider,
-            repo: pr.repository,
-            operation: 'pr-status',
-            args: { number: pr.number },
-          });
+          const status = await beforeDeadline(
+            sourceControlOperation({
+              projectId: meta.projectId,
+              provider,
+              repo: pr.repository,
+              operation: 'pr-status',
+              args: { number: pr.number },
+            }),
+            deadline,
+          );
           if (!status?.state) {
             throw new Error(`PR status unavailable for ${pr.repository}#${pr.number}`);
           }
@@ -7219,19 +9409,63 @@ const runPrWaitReconciler = async ({ waits: injectedWaits = null } = {}) => {
       if (wake.woken) out.woken += 1;
       else if (wake.duplicate) out.duplicates += 1;
     } catch (error) {
+      if (deferRowAtDeadline(error, previous)) {
+        out.checked -= 1;
+        lastChecked = previous;
+        break;
+      }
       out.errors.push({
         executionId: wait.executionId,
         unitSlug: wait.slug,
         error: error?.message ?? String(error),
       });
+      if (error?.code === SWEEP_BUDGET_EXHAUSTED) {
+        warnRowSkippedAtDeadline(sweep, wait.executionId);
+        break;
+      }
     }
   }
-  return out;
+  const deferred = waits.length - out.checked;
+  if (claim && deferred > 0) await releaseSweepRemainder({ sweep, claim, lastChecked });
+  if (injectedWaits) return out;
+  return {
+    ...out,
+    ...reportSweep({ sweep, trigger, out, claim, deferred, startedMs, nowIso }),
+  };
 };
 
-const runScheduledMaintenance = async (event = {}) => {
-  const prWaits = await runPrWaitReconciler(event);
-  const durableExecutions = await runDurableExecutionWatchdog(event);
+// Runs one sweep; a failure is logged and reported in the result, so the other
+// sweep still runs in this tick.
+const settleSweep = async (sweep, run) => {
+  try {
+    return await run();
+  } catch (error) {
+    logger.error('Scheduled maintenance sweep failed', { sweep, error });
+    return { failed: true, error: error?.message ?? String(error) };
+  }
+};
+
+// The watchdog runs first: one status lookup per intent keeps it bounded, and it
+// is the safety net for live grants, so a slow Git provider in the reconciler
+// cannot keep it from running. Together the two caps stay under the one-minute
+// schedule interval. The invocation succeeds even when a sweep failed: the
+// next tick is the retry, and an asynchronous retry would run both sweeps again
+// and end in the function's on-failure destination.
+const runScheduledMaintenance = async (event = {}, context = null) => {
+  const durableExecutions = await settleSweep('durable-watchdog', () =>
+    runDurableExecutionWatchdog({
+      ...event,
+      budgetMs: sweepBudgetMs(context, 0.4, WATCHDOG_BUDGET_CAP_MS),
+      trigger: 'schedule',
+    }),
+  );
+  const prWaits = await settleSweep('pr-wait-reconciler', () =>
+    runPrWaitReconciler({
+      ...event,
+      budgetMs: sweepBudgetMs(context, 0.6, PR_WAIT_RECONCILER_BUDGET_CAP_MS),
+      trigger: 'schedule',
+    }),
+  );
   return { prWaits, durableExecutions };
 };
 
@@ -7376,7 +9610,8 @@ const mapFeedbackBatch = (batch) => ({
 // server-side so intent + project views agree; an unpriced model (newer / Kiro)
 // yields `cost.priced: false` rather than a misleading $0. A Kiro `credits`
 // sample carries its own stamped $/credit rate and prices as an ESTIMATE
-// (`cost.estimated: true`).
+// (`cost.estimated: true`). A sample recorded after the CLI ended without its
+// usage report is a lower bound (`incomplete: true`).
 const mapMetricsWithCost = (metrics = [], stages = [], priceFor) => {
   const modelByStage = new Map(stages.map((s) => [s.stageInstanceId, s.resolvedModel ?? null]));
   return metrics.map((m) => {
@@ -7394,6 +9629,8 @@ const mapMetricsWithCost = (metrics = [], stages = [], priceFor) => {
           : (m.metrics ?? {}),
       timestamp: m.timestamp,
       model,
+      ...(m.measured ? { measured: true } : {}),
+      ...(m.incomplete ? { incomplete: true } : {}),
       cost: costForMetrics(m.metrics ?? {}, model, priceFor, m.creditRate ?? null),
     };
   });
@@ -7405,7 +9642,8 @@ const mapMetricsWithCost = (metrics = [], stages = [], priceFor) => {
 // was priceable — EXCEPT that an unpriced Kiro token sample counts as covered
 // when the same stage also has a credit-priced sample (the credits ARE that
 // stage's spend; its token counts are usage detail). `estimated` marks that
-// credit-priced (Kiro overage-rate) dollars contributed to the total.
+// credit-priced (Kiro overage-rate) dollars, or an incomplete sample's lower
+// bound, contributed to the total.
 const summarizeExecutionMetrics = (metrics = [], stages = [], priceFor) => {
   const mapped = mapMetricsWithCost(metrics, stages, priceFor);
   const aggregated = aggregateMetrics(
@@ -7426,7 +9664,7 @@ const summarizeExecutionMetrics = (metrics = [], stages = [], priceFor) => {
   const priced =
     costed.length > 0 &&
     costed.every((m) => m.cost?.priced || creditPricedStages.has(m.stageInstanceId));
-  const estimated = costed.some((m) => m.cost?.estimated);
+  const estimated = costed.some((m) => m.cost?.estimated || m.incomplete);
   return {
     metrics: aggregated,
     cost: { totalCost, currency: 'USD', priced, estimated, hasCostedSamples: costed.length > 0 },
@@ -7439,7 +9677,8 @@ const summarizeExecutionMetrics = (metrics = [], stages = [], priceFor) => {
 // rewind), and the run must still be parked on that gate: either META points
 // at it (an engine gate or a once-per-workflow question) or the stage that
 // asked it is WAITING_FOR_HUMAN on it (a unit-lane question parks only its own
-// stage, while META stays RUNNING for the sibling lanes).
+// stage, while META stays RUNNING for the sibling lanes), or it is a lane gate
+// of the current run (it parks only its unit).
 const resumeOwed = ({ meta, gate, stageRow = null }) =>
   Boolean(
     gate &&
@@ -7448,6 +9687,7 @@ const resumeOwed = ({ meta, gate, stageRow = null }) =>
     !gate.callbackConsumedAt &&
     ['RUNNING', 'WAITING'].includes(meta?.status) &&
     (meta.pendingHumanTaskId === gate.humanTaskId ||
+      (gate.laneGate === true && gate.orchestratorRunId === meta.orchestratorRunId) ||
       (stageRow?.state === 'WAITING_FOR_HUMAN' &&
         stageRow.pendingHumanTaskId === gate.humanTaskId)),
   );
@@ -7489,6 +9729,7 @@ const mapHumanTask = (h) => ({
   ...('nextStageId' in h ? { nextStageId: h.nextStageId ?? null } : {}),
   questions: h.questions ?? null,
   answer: h.answer ?? null,
+  attachments: h.attachments ?? [],
   answeredBy: h.answeredBy ?? null,
   answeredByName: h.answeredByName ?? null,
   answeredAt: h.answeredAt ?? null,

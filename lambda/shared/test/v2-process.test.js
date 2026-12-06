@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { afterAll, beforeAll, describe, it, expect, beforeEach, vi } from 'vitest';
 import { LOOP_BACK_LIMIT } from '../stage-loopback.js';
 import { mockClient } from 'aws-sdk-client-mock';
 import {
@@ -51,6 +51,13 @@ import {
   TRACKER_SYNC_STATES,
 } from '../v2-process-keys.js';
 import { createProcessStore } from '../v2-process-store.js';
+import { NATIVE_ENGINE } from '../native-execution.js';
+import {
+  cleanup,
+  createAuthTable,
+  ddb as tableClient,
+  requireDynamoDbLocal,
+} from './helpers/auth-table.js';
 
 describe('stage attempt ownership transactions', () => {
   const ownership = { orchestratorRunId: 'run1', stageCallbackId: 'cb1', stageInstanceId: 's1' };
@@ -79,6 +86,145 @@ describe('stage attempt ownership transactions', () => {
       });
     },
   );
+  const usageWrite = (extra = {}) => ({
+    executionId: 'e1',
+    stageInstanceId: 's1',
+    samples: [
+      { metrics: { tokensInput: 5 }, resolvedModel: 'opus', measured: true },
+      { metrics: { tokensInput: 2 }, resolvedModel: 'haiku', measured: true, incomplete: true },
+    ],
+    cliUsageTotals: { sessionId: 'sess-1', totals: { opus: { tokensInput: 9 } } },
+    requestId: 'req-1',
+    recordedAt: '2026-11-23T12:00:00.000Z',
+    ...extra,
+  });
+  const usageStore = (clock = '2026-11-23T12:05:00.000Z') => {
+    const ddb = { send: vi.fn(async () => ({})) };
+    return { ddb, store: createProcessStore({ ddb, tableName: 't', clock: () => clock }) };
+  };
+  it('records stage usage samples and the session totals in one fenced transaction', async () => {
+    const { ddb, store } = usageStore();
+    const rows = await store.recordStageUsage(usageWrite({ ownership }));
+    const transactions = ddb.send.mock.calls.filter(
+      ([command]) => command instanceof TransactWriteCommand,
+    );
+    expect(transactions).toHaveLength(1);
+    const { TransactItems: items } = transactions[0][0].input;
+    expect(items[0].ConditionCheck).toMatchObject({
+      Key: { sk: 'META' },
+      ExpressionAttributeValues: { ':ownedRun': 'run1' },
+    });
+    expect(items.slice(1, 3).map((item) => item.Put.Item)).toMatchObject([
+      { metricId: 'req-1-0', resolvedModel: 'opus', measured: true },
+      { metricId: 'req-1-1', resolvedModel: 'haiku', measured: true, incomplete: true },
+    ]);
+    expect(items[1].Put.Item.sk).toBe('METRIC#2026-11-23T12:00:00.000Z#req-1-0');
+    expect(items[1].Put.ConditionExpression).toBe('attribute_not_exists(pk)');
+    expect(items[3].Update).toMatchObject({
+      Key: { pk: 'EXEC#e1', sk: 'STAGE#s1' },
+      UpdateExpression: 'SET cliUsageTotals = :t',
+      ConditionExpression: 'attribute_exists(pk) AND stageCallbackId = :ownedCallback',
+      ExpressionAttributeValues: {
+        ':t': { sessionId: 'sess-1', totals: { opus: { tokensInput: 9 } } },
+        ':ownedCallback': 'cb1',
+      },
+    });
+    expect(rows.map((row) => row.metricId)).toEqual(['req-1-0', 'req-1-1']);
+  });
+  it('builds the same stage usage write when it is repeated, so a repeat is refused', async () => {
+    const { ddb, store } = usageStore();
+    await store.recordStageUsage(usageWrite({ ownership }));
+    await store.recordStageUsage(usageWrite({ ownership }));
+    const [first, second] = ddb.send.mock.calls
+      .filter(([command]) => command instanceof TransactWriteCommand)
+      .map(([command]) => command.input);
+    expect(second).toEqual(first);
+  });
+  it('refuses a fence for another stage than the one written', async () => {
+    const { ddb, store } = usageStore();
+    await expect(
+      store.recordStageUsage(usageWrite({ ownership: { ...ownership, stageInstanceId: 's2' } })),
+    ).rejects.toThrow('recordStageUsage ownership names another stage');
+    expect(ddb.send).not.toHaveBeenCalled();
+  });
+  it('records stage usage without totals, or without fencing for a legacy dispatch', async () => {
+    const { ddb, store } = usageStore();
+    await store.recordStageUsage(usageWrite({ cliUsageTotals: null }));
+    const { TransactItems: items } = ddb.send.mock.calls[0][0].input;
+    expect(items.map((item) => Object.keys(item)[0])).toEqual(['Put', 'Put']);
+    ddb.send.mockClear();
+    expect(await store.recordStageUsage(usageWrite({ samples: [], cliUsageTotals: null }))).toEqual(
+      [],
+    );
+    expect(ddb.send).not.toHaveBeenCalled();
+  });
+  const cancelled = (...codes) =>
+    Object.assign(new Error('cancelled'), {
+      name: 'TransactionCanceledException',
+      CancellationReasons: codes.map((Code) => ({ Code })),
+    });
+  // Items: run check, two samples, the totals update (with the stage check).
+  it.each([
+    ['run_fence', ['ConditionalCheckFailed', 'None', 'None', 'None']],
+    ['stage_fence', ['None', 'None', 'None', 'ConditionalCheckFailed']],
+  ])('says which fence refused stage usage (%s)', async (code, reasons) => {
+    const { ddb, store } = usageStore();
+    ddb.send.mockRejectedValueOnce(cancelled(...reasons));
+    await expect(store.recordStageUsage(usageWrite({ ownership }))).rejects.toMatchObject({
+      name: 'ConditionalCheckFailedException',
+      code,
+    });
+  });
+  it('returns the rows of a repeated write that already landed', async () => {
+    const { ddb, store } = usageStore();
+    ddb.send.mockRejectedValueOnce(
+      cancelled('None', 'ConditionalCheckFailed', 'ConditionalCheckFailed', 'None'),
+    );
+    const rows = await store.recordStageUsage(usageWrite({ ownership }));
+    expect(rows.map((row) => row.metricId)).toEqual(['req-1-0', 'req-1-1']);
+  });
+  it.each([
+    // Run check, stage check, two samples.
+    ['with ownership and no totals', { cliUsageTotals: null, ownership }, [2, 3], 'stage_fence', 1],
+    // Two samples, the totals update.
+    ['without ownership', {}, [0, 1], undefined, 2],
+  ])('maps refusals %s', async (_label, extra, puts, stageCode, stageIndex) => {
+    const { ddb, store } = usageStore();
+    const size = puts.length + 2;
+    const codes = (...failedAt) =>
+      Array.from({ length: size }, (_, i) =>
+        failedAt.includes(i) ? 'ConditionalCheckFailed' : 'None',
+      );
+    ddb.send.mockRejectedValueOnce(cancelled(...codes(...puts)));
+    const rows = await store.recordStageUsage(usageWrite(extra));
+    expect(rows.map((row) => row.metricId)).toEqual(['req-1-0', 'req-1-1']);
+    ddb.send.mockRejectedValueOnce(cancelled(...codes(stageIndex)));
+    const refused = await store.recordStageUsage(usageWrite(extra)).catch((error) => error);
+    expect(refused).toMatchObject({ name: 'ConditionalCheckFailedException' });
+    expect(refused.code).toBe(stageCode);
+  });
+  it('returns the rows of a write that landed even when the fence now refuses', async () => {
+    const { ddb, store } = usageStore();
+    ddb.send.mockRejectedValueOnce(
+      cancelled(
+        'ConditionalCheckFailed',
+        'ConditionalCheckFailed',
+        'ConditionalCheckFailed',
+        'None',
+      ),
+    );
+    const rows = await store.recordStageUsage(usageWrite({ ownership }));
+    expect(rows).toHaveLength(2);
+  });
+  it('rethrows a failure that is not a refused condition', async () => {
+    const { ddb, store } = usageStore();
+    ddb.send.mockRejectedValueOnce(
+      Object.assign(new Error('slow'), { name: 'ThrottlingException' }),
+    );
+    await expect(store.recordStageUsage(usageWrite({ ownership }))).rejects.toMatchObject({
+      name: 'ThrottlingException',
+    });
+  });
   it('fences gate answers with the same ownership checks as worker writes', async () => {
     const { ddb, store } = setup();
     await store.supersedeHumanTask({ executionId: 'e1', humanTaskId: 'h1', ownership });
@@ -334,7 +480,7 @@ describe('stage attempt ownership transactions', () => {
     });
     expect(tx.TransactItems[1].Update).toMatchObject({
       ConditionExpression:
-        '(attribute_not_exists(deliveryLeaseUntil) OR deliveryLeaseUntil <= :deliveryNow) AND orchestratorRunId = :ifOrid',
+        '(attribute_not_exists(deliveryLeaseUntil) OR deliveryLeaseUntil <= :deliveryNow) AND (attribute_not_exists(branchCleanupLeaseUntil) OR branchCleanupLeaseUntil <= :deliveryNow) AND orchestratorRunId = :ifOrid',
       ExpressionAttributeValues: { ':ifOrid': 'run1', ':ph': 'eg-1', ':status': 'WAITING' },
     });
     expect(
@@ -342,6 +488,29 @@ describe('stage attempt ownership transactions', () => {
         ([cmd]) => cmd instanceof PutCommand || cmd instanceof UpdateCommand,
       ),
     ).toBe(false);
+  });
+  it('creates a lane gate under the run check without parking META', async () => {
+    const { ddb, store } = setup();
+    await store.createHumanTask({
+      executionId: 'e1',
+      humanTaskId: 'eg-lane-1',
+      unitSlug: 'billing',
+      orchestratorRunId: 'run1',
+      laneGate: true,
+    });
+    const tx = ddb.send.mock.calls.find(([cmd]) => cmd instanceof TransactWriteCommand)[0].input;
+    expect(tx.TransactItems).toHaveLength(2);
+    expect(tx.TransactItems[0].Put.Item).toMatchObject({
+      humanTaskId: 'eg-lane-1',
+      unitSlug: 'billing',
+      orchestratorRunId: 'run1',
+      laneGate: true,
+    });
+    const meta = tx.TransactItems[1].Update;
+    expect(meta.ConditionExpression).toContain('orchestratorRunId = :ifOrid');
+    expect(meta.ExpressionAttributeValues).toMatchObject({ ':ifOrid': 'run1' });
+    expect(meta.UpdateExpression).not.toContain('#status');
+    expect(meta.UpdateExpression).not.toContain('pendingHumanTaskId');
   });
   it.each([false, true])(
     'conditions answers on the gate run and stage callback, and returns the committed row (steering: %s)',
@@ -754,6 +923,34 @@ describe('createProcessStore', () => {
     expect(input.UpdateExpression).toContain('projectType = :pt');
   });
 
+  it('persists the per-CLI models of a draft and stores an empty map as null', async () => {
+    ddb.on(UpdateCommand).resolves({ Attributes: {} });
+    await store.updateExecution({ executionId: 'e1', cliModels: { claude: 'model-a' } });
+    await store.updateExecution({ executionId: 'e1', cliModels: {} });
+    await store.updateExecution({ executionId: 'e1', cliModels: null });
+    const inputs = ddb.commandCalls(UpdateCommand).map((call) => call.args[0].input);
+    expect(inputs.map((input) => input.ExpressionAttributeValues[':clm'])).toEqual([
+      { claude: 'model-a' },
+      null,
+      null,
+    ]);
+    for (const input of inputs) {
+      expect(input.UpdateExpression).toContain('cliModels = :clm');
+      // A change of the models is a draft edit: it moves the revision a
+      // browser's save is checked against, with or without a precondition.
+      expect(input.UpdateExpression).toContain(
+        'draftRevision = if_not_exists(draftRevision, :draftZero) + :draftOne',
+      );
+    }
+    await store.updateExecution({ executionId: 'e1', cliModels: null, ifDraftRevision: 4 });
+    const guarded = ddb.commandCalls(UpdateCommand).at(-1).args[0].input;
+    expect(guarded.UpdateExpression).toContain('draftRevision = :nextDraftRevision');
+    expect(guarded.ExpressionAttributeValues[':nextDraftRevision']).toBe(5);
+    await expect(
+      store.updateExecution({ executionId: 'e1', cliModels: ['model-a'] }),
+    ).rejects.toThrow('cliModels must be a {cli: model} object or null');
+  });
+
   it('removes the sparse active projection on a terminal execution state', async () => {
     ddb.on(UpdateCommand).resolves({ Attributes: { status: 'FAILED' } });
     await store.updateExecution({
@@ -861,6 +1058,70 @@ describe('createProcessStore', () => {
         stageCallbackId: 'stale-callback',
       }),
     ).resolves.toBeNull();
+  });
+
+  it('failStageAttemptForGrantRetirement overrides the worker’s own verdict, fenced by attempt and run', async () => {
+    ddb.on(UpdateCommand).resolves({ Attributes: { state: 'FAILED' } });
+    await expect(
+      store.failStageAttemptForGrantRetirement({
+        executionId: 'e1',
+        stageInstanceId: 'si-1',
+        stageCallbackId: 'cb-1',
+        orchestratorRunId: 'run-1',
+      }),
+    ).resolves.toEqual({ state: 'FAILED' });
+    const input = ddb.commandCalls(UpdateCommand)[0].args[0].input;
+    expect(input.ConditionExpression).toBe(
+      'attribute_exists(pk) AND #state IN (:running, :succeeded, :waiting) AND ' +
+        'stageCallbackId = :callbackId AND ' +
+        '(attribute_not_exists(orchestratorRunId) OR orchestratorRunId = :runId)',
+    );
+    expect(input.ExpressionAttributeValues).toMatchObject({
+      ':running': 'RUNNING',
+      ':succeeded': 'SUCCEEDED',
+      ':waiting': 'WAITING_FOR_HUMAN',
+      ':failed': 'FAILED',
+      ':callbackId': 'cb-1',
+      ':runId': 'run-1',
+      ':err': 'gateway_grant_retirement_failed',
+    });
+    expect(input.ExpressionAttributeValues[':g2sk']).toBe(
+      executionTypeStateIndex({ executionId: 'e1', type: 'STAGE', state: 'FAILED', id: 'si-1' })
+        .GSI2SK,
+    );
+  });
+
+  it('failStageAttemptForGrantRetirement leaves another attempt’s row alone', async () => {
+    ddb
+      .on(UpdateCommand)
+      .rejects(Object.assign(new Error('cas'), { name: 'ConditionalCheckFailedException' }));
+    await expect(
+      store.failStageAttemptForGrantRetirement({
+        executionId: 'e1',
+        stageInstanceId: 'si-1',
+        stageCallbackId: 'stale-callback',
+      }),
+    ).resolves.toBeNull();
+    expect(ddb.commandCalls(UpdateCommand)[0].args[0].input.ConditionExpression).not.toContain(
+      ':runId',
+    );
+  });
+
+  it('adds and clears unretired grant jtis on META as a string set', async () => {
+    ddb.on(UpdateCommand).resolves({});
+    await store.addPendingGrantRetirements({ executionId: 'e1', grantIds: ['j1', 'j1', 'j2'] });
+    await store.clearPendingGrantRetirements({ executionId: 'e1', grantIds: ['j1'] });
+    expect(await store.addPendingGrantRetirements({ executionId: 'e1', grantIds: [] })).toBeNull();
+    const [add, clear] = ddb.commandCalls(UpdateCommand).map((c) => c.args[0].input);
+    expect(ddb.commandCalls(UpdateCommand)).toHaveLength(2);
+    expect(add).toMatchObject({
+      Key: { pk: 'EXEC#e1', sk: 'META' },
+      UpdateExpression: 'ADD pendingGrantRetirements :ids SET updatedAt = :ts',
+      ConditionExpression: 'attribute_exists(pk)',
+    });
+    expect(add.ExpressionAttributeValues[':ids']).toEqual(new Set(['j1', 'j2']));
+    expect(clear.UpdateExpression).toBe('DELETE pendingGrantRetirements :ids SET updatedAt = :ts');
+    expect(clear.ExpressionAttributeValues[':ids']).toEqual(new Set(['j1']));
   });
 
   it('resumeStageRow folds the open park window into waitMs, clears parkedAt, preserves startedAt/attempt', async () => {
@@ -1031,6 +1292,70 @@ describe('createProcessStore', () => {
     ddb.on(QueryCommand).resolves({ Items: [] });
     await store.listEvents('e1', { consistentRead: true });
     expect(ddb.commandCalls(QueryCommand)[0].args[0].input.ConsistentRead).toBe(true);
+  });
+
+  it('reads only STAGE and HUMAN keys for approval guidance, without reading execution history', async () => {
+    const rows = [
+      { pk: 'EXEC#e1', sk: 'STAGE#s1' },
+      { pk: 'EXEC#e1', sk: 'HUMAN#h1' },
+      { pk: 'EXEC#e1', sk: 'EVENT#T#1' },
+      { pk: 'EXEC#e1', sk: 'READ#T#1' },
+      { pk: 'EXEC#e1', sk: 'METRIC#T#1' },
+      { pk: 'EXEC#e1', sk: 'STEER#T#1' },
+      { pk: 'EXEC#other', sk: 'STAGE#s2' },
+    ];
+    const readRows = [];
+    ddb.on(QueryCommand).callsFake((input) => {
+      const values = input.ExpressionAttributeValues;
+      const selected = rows.filter(
+        (row) => row.pk === values[':pk'] && row.sk.startsWith(values[':p'] ?? ''),
+      );
+      readRows.push(...selected);
+      return { Items: selected };
+    });
+    expect(await store.getApprovalGuidanceRecords('e1')).toEqual({
+      stages: [rows[0]],
+      humanTasks: [rows[1]],
+    });
+    expect(readRows).toEqual(expect.arrayContaining([rows[0], rows[1]]));
+    expect(readRows).toHaveLength(2);
+    const queries = ddb.commandCalls(QueryCommand).map((call) => call.args[0].input);
+    expect(queries).toHaveLength(2);
+    expect(queries.map((input) => input.ExpressionAttributeValues[':p']).toSorted()).toEqual([
+      'HUMAN#',
+      'STAGE#',
+    ]);
+    for (const input of queries) {
+      expect(input).toMatchObject({
+        TableName: 'v2-proc',
+        ConsistentRead: true,
+        KeyConditionExpression: 'pk = :pk AND begins_with(sk, :p)',
+        ExpressionAttributeValues: { ':pk': 'EXEC#e1' },
+      });
+      expect(input.FilterExpression).toBeUndefined();
+    }
+  });
+
+  it('paginates each approval-guidance prefix independently', async () => {
+    const firstStage = { pk: 'EXEC#e1', sk: 'STAGE#s1' };
+    const lastStage = { pk: 'EXEC#e1', sk: 'STAGE#s2' };
+    const firstGate = { pk: 'EXEC#e1', sk: 'HUMAN#h1' };
+    const lastGate = { pk: 'EXEC#e1', sk: 'HUMAN#h2' };
+    ddb.on(QueryCommand).callsFake((input) => {
+      const [first, last] =
+        input.ExpressionAttributeValues[':p'] === 'STAGE#'
+          ? [firstStage, lastStage]
+          : [firstGate, lastGate];
+      if (!input.ExclusiveStartKey) return { Items: [first], LastEvaluatedKey: first };
+      expect(input.ExclusiveStartKey).toEqual(first);
+      expect(input.ConsistentRead).toBe(true);
+      return { Items: [last] };
+    });
+    expect(await store.getApprovalGuidanceRecords('e1')).toEqual({
+      stages: [firstStage, lastStage],
+      humanTasks: [firstGate, lastGate],
+    });
+    expect(ddb.commandCalls(QueryCommand)).toHaveLength(4);
   });
 
   it('getExecutionRecords groups rows by SK prefix', async () => {
@@ -1223,6 +1548,26 @@ describe('createProcessStore', () => {
     expect(ddb.commandCalls(QueryCommand)).toHaveLength(2);
   });
 
+  it('getOutputsPage stops at the first page boundary past maxBytes', async () => {
+    const row = (seq) => ({ sk: `OUTPUT#00000000000${seq}`, seq, content: 'x'.repeat(100) });
+    ddb
+      .on(QueryCommand)
+      .resolvesOnce({ Items: [row(1)], LastEvaluatedKey: { pk: 'EXEC#e1', sk: 'a' } })
+      .resolvesOnce({ Items: [row(2)], LastEvaluatedKey: { pk: 'EXEC#e1', sk: 'b' } })
+      .resolvesOnce({ Items: [row(3)] });
+    const page = await store.getOutputsPage('e1', { stageInstanceId: 'si-1', maxBytes: 150 });
+    expect(page.items.map((r) => r.seq)).toEqual([1, 2]);
+    expect(page.more).toBe(true);
+    expect(ddb.commandCalls(QueryCommand)).toHaveLength(2);
+    expect(ddb.commandCalls(QueryCommand)[0].args[0].input.FilterExpression).toBe(
+      '(stageInstanceId = :sid)',
+    );
+    expect(await store.getOutputsPage('e1', { afterSeq: 999_999_999_999, maxBytes: 1 })).toEqual({
+      items: [],
+      more: false,
+    });
+  });
+
   it('recordMetric stores the numeric bag', async () => {
     ddb.on(PutCommand).resolves({});
     await store.recordMetric({
@@ -1303,6 +1648,36 @@ describe('createProcessStore', () => {
     const all = await store.listProjectExecutions({ projectId: 'p1', limit: 1 });
     expect(all).toHaveLength(1);
     expect(ddb.commandCalls(QueryCommand)).toHaveLength(1);
+  });
+
+  it('listProjectExecutionsPage resumes from the four cursor keys and maps a refused key to 400', async () => {
+    const cursor = {
+      pk: 'EXEC#e1',
+      sk: 'META',
+      GSI1PK: 'PROJECT#p1',
+      GSI1SK: 'STATUS#RUNNING#STARTED#t#EXEC#e1',
+    };
+    ddb.on(QueryCommand).resolvesOnce({ Items: [{ sk: 'META', executionId: 'e2' }] });
+    const page = await store.listProjectExecutionsPage({ projectId: 'p1', limit: 50, cursor });
+    expect(page).toEqual({ items: [{ sk: 'META', executionId: 'e2' }], cursor: null });
+    const input = ddb.commandCalls(QueryCommand)[0].args[0].input;
+    expect(input).toMatchObject({ IndexName: 'GSI1', Limit: 50, ExclusiveStartKey: cursor });
+    // The same key condition as the drained list, so both read the same rows.
+    expect(input.KeyConditionExpression).toBe('GSI1PK = :pk');
+
+    ddb.reset();
+    ddb.on(QueryCommand).rejects(
+      Object.assign(new Error('The provided starting key is invalid'), {
+        name: 'ValidationException',
+      }),
+    );
+    await expect(
+      store.listProjectExecutionsPage({ projectId: 'p1', limit: 50, cursor }),
+    ).rejects.toMatchObject({ statusCode: 400 });
+    // Without a cursor the error is not the caller's and stays a 500.
+    await expect(store.listProjectExecutionsPage({ projectId: 'p1', limit: 50 })).rejects.toThrow(
+      'The provided starting key is invalid',
+    );
   });
 
   it('listUnits drains every Query page (lanes must never be invisible to the scheduler)', async () => {
@@ -2055,11 +2430,56 @@ describe('steering store methods', () => {
     });
     const input = ddb.commandCalls(UpdateCommand)[0].args[0].input;
     expect(input.ConditionExpression).toBe(
-      '(attribute_not_exists(deliveryLeaseUntil) OR deliveryLeaseUntil <= :deliveryNow) AND orchestratorRunId = :ifOrid',
+      '(attribute_not_exists(deliveryLeaseUntil) OR deliveryLeaseUntil <= :deliveryNow) AND (attribute_not_exists(branchCleanupLeaseUntil) OR branchCleanupLeaseUntil <= :deliveryNow) AND orchestratorRunId = :ifOrid',
     );
     expect(input.ExpressionAttributeValues[':ifOrid']).toBe('run-1');
   });
 
+  it('claims an ended run for branch cleanup only while that run owns it', async () => {
+    store = createProcessStore({
+      ddb,
+      tableName: 'v2-proc',
+      clock: () => '2026-11-20T09:00:00.000Z',
+    });
+    ddb.on(UpdateCommand).resolves({ Attributes: { executionId: 'e1', status: 'FAILED' } });
+    const claimed = await store.claimBranchCleanup({
+      executionId: 'e1',
+      projectId: 'p1',
+      runId: 'run-1',
+      statuses: ['CANCELLED', 'FAILED'],
+      leaseMs: 60_000,
+    });
+    expect(claimed).toMatchObject({
+      status: 'FAILED',
+      branchCleanupLeaseUntil: expect.any(String),
+    });
+    const input = ddb.commandCalls(UpdateCommand)[0].args[0].input;
+    expect(input.ConditionExpression).toBe(
+      'orchestratorRunId = :run AND projectId = :project AND #status IN (:s0, :s1) AND (attribute_not_exists(branchCleanupLeaseUntil) OR branchCleanupLeaseUntil <= :now) AND (attribute_not_exists(deliveryLeaseUntil) OR deliveryLeaseUntil <= :now)',
+    );
+    expect(input.ExpressionAttributeValues).toMatchObject({
+      ':run': 'run-1',
+      ':project': 'p1',
+      ':s0': 'CANCELLED',
+      ':s1': 'FAILED',
+    });
+    ddb.reset();
+    ddb
+      .on(UpdateCommand)
+      .rejects(Object.assign(new Error('cas'), { name: 'ConditionalCheckFailedException' }));
+    expect(
+      await store.claimBranchCleanup({
+        executionId: 'e1',
+        projectId: 'p1',
+        runId: 'run-1',
+        statuses: ['FAILED'],
+        leaseMs: 60_000,
+      }),
+    ).toBeNull();
+    expect(
+      await store.releaseBranchCleanup({ executionId: 'e1', runId: 'run-1', leaseUntil: 'T' }),
+    ).toBe(false);
+  });
   it('unparks only the expected run and pending gate', async () => {
     ddb.on(UpdateCommand).resolves({ Attributes: { status: 'RUNNING' } });
     ddb.on(GetCommand).resolves({ Item: { projectId: 'p1' } });
@@ -2073,7 +2493,7 @@ describe('steering store methods', () => {
     });
     const input = ddb.commandCalls(UpdateCommand)[0].args[0].input;
     expect(input.ConditionExpression).toBe(
-      '(attribute_not_exists(deliveryLeaseUntil) OR deliveryLeaseUntil <= :deliveryNow) AND #status = :fromStatus AND orchestratorRunId = :ifOrid AND pendingHumanTaskId = :ifPendingHumanTaskId',
+      '(attribute_not_exists(deliveryLeaseUntil) OR deliveryLeaseUntil <= :deliveryNow) AND (attribute_not_exists(branchCleanupLeaseUntil) OR branchCleanupLeaseUntil <= :deliveryNow) AND #status = :fromStatus AND orchestratorRunId = :ifOrid AND pendingHumanTaskId = :ifPendingHumanTaskId',
     );
     expect(input.ExpressionAttributeValues).toMatchObject({
       ':fromStatus': 'WAITING',
@@ -2548,6 +2968,10 @@ describe('unit dimension on row builders', () => {
     expect(buildHumanTaskRow({ ...base, humanTaskId: 'h1', kind: 'question' }).unitSlug).toBeNull();
     expect(buildOutputRow({ ...base, seq: 1, content: 'x' }).unitSlug).toBeNull();
     expect(buildMetricRow({ ...base, metricId: 'm1', metrics: {} }).unitSlug).toBeNull();
+    expect(buildMetricRow({ ...base, metricId: 'm1', metrics: {} })).not.toHaveProperty('measured');
+    expect(
+      buildMetricRow({ ...base, metricId: 'm1', metrics: {}, measured: true, incomplete: true }),
+    ).toMatchObject({ measured: true, incomplete: true });
     expect(
       buildSensorRow({
         ...base,
@@ -2931,5 +3355,358 @@ describe('createProcessStore — clearing the resume marker of one gate', () => 
     const input = ddb.commandCalls(UpdateCommand)[0].args[0].input;
     expect(input.ConditionExpression).toContain('resumeRequired.humanTaskId = :ifRrh');
     expect(input.ExpressionAttributeValues[':ifRrh']).toBe('h1');
+  });
+});
+
+describe('createProcessStore — missing execution id', () => {
+  const ddb = mockClient(DynamoDBDocumentClient);
+  let store;
+  const writes = () =>
+    [PutCommand, UpdateCommand, TransactWriteCommand, BatchWriteCommand].flatMap((command) =>
+      ddb.commandCalls(command),
+    );
+  beforeEach(() => {
+    ddb.reset();
+    ddb.on(TransactWriteCommand).resolves({});
+    ddb.on(UpdateCommand).resolves({ Attributes: {} });
+    ddb.on(PutCommand).resolves({});
+    ddb.on(GetCommand).resolves({});
+    ddb.on(QueryCommand).resolves({ Items: [] });
+    ddb.on(BatchWriteCommand).resolves({});
+    store = createProcessStore({ ddb, tableName: 'v2-proc', clock: () => 'T' });
+  });
+
+  const meta = (executionId) => ({
+    executionId,
+    projectId: 'p1',
+    intentId: 'i1',
+    status: 'CREATED',
+    workflowId: 'w',
+    workflowVersion: 1,
+  });
+  const missing = [undefined, null, '', ' ', 'undefined', 'null'];
+
+  it.each(missing)('createExecution refuses the id %j and writes nothing', async (executionId) => {
+    await expect(store.createExecution(meta(executionId))).rejects.toMatchObject({
+      name: 'InvalidExecutionIdError',
+      statusCode: 400,
+    });
+    expect(writes()).toHaveLength(0);
+  });
+
+  it.each(missing)('updateExecution refuses the id %j and writes nothing', async (executionId) => {
+    await expect(store.updateExecution({ executionId, status: 'RUNNING' })).rejects.toMatchObject({
+      name: 'InvalidExecutionIdError',
+    });
+    expect(writes()).toHaveLength(0);
+  });
+
+  it.each(missing)('appendEvent refuses the id %j and writes nothing', async (executionId) => {
+    await expect(
+      store.appendEvent({ executionId, type: 'STAGE_STARTED', actor: 'system', summary: 's' }),
+    ).rejects.toMatchObject({ name: 'InvalidExecutionIdError' });
+    expect(writes()).toHaveLength(0);
+  });
+
+  it.each(missing)(
+    'updateStageState refuses the id %j in its transaction and writes nothing',
+    async (executionId) => {
+      ddb.on(GetCommand).resolves({ Item: { projectId: 'p1', startedAt: 'T' } });
+      await expect(
+        store.updateStageState({
+          executionId,
+          stageInstanceId: 's1',
+          state: 'FAILED',
+          ownership: { orchestratorRunId: 'run1', stageCallbackId: 'cb1', stageInstanceId: 's1' },
+        }),
+      ).rejects.toMatchObject({ name: 'InvalidExecutionIdError' });
+      expect(writes()).toHaveLength(0);
+    },
+  );
+
+  it('still writes a real execution id', async () => {
+    await store.createExecution(meta('e1'));
+    expect(ddb.commandCalls(TransactWriteCommand)).toHaveLength(1);
+  });
+
+  it('does not block reads for an unknown id', async () => {
+    await expect(store.getExecution(undefined)).resolves.toBeNull();
+    expect(ddb.commandCalls(GetCommand)).toHaveLength(1);
+  });
+
+  it('lets deleteExecution clean up an orphan partition', async () => {
+    ddb.on(QueryCommand).resolves({
+      Items: [
+        { pk: 'EXEC#undefined', sk: 'META' },
+        { pk: 'EXEC#undefined', sk: 'EVENT#T#e1' },
+      ],
+    });
+    await store.deleteExecution('undefined');
+    const deleted = ddb
+      .commandCalls(BatchWriteCommand)
+      .flatMap((call) => Object.values(call.args[0].input.RequestItems).flat());
+    expect(deleted).toEqual([
+      { DeleteRequest: { Key: { pk: 'EXEC#undefined', sk: 'EVENT#T#e1' } } },
+    ]);
+  });
+});
+
+describe('createProcessStore — native workspace record', () => {
+  // The other suites of this file replace `send` on the DocumentClient class
+  // (mockClient), which also covers the client of the table helper. Only
+  // DynamoDB evaluates the condition of this write, so this suite sends through
+  // the base client's `send`, which the mock leaves alone.
+  const baseSend = Object.getPrototypeOf(DynamoDBDocumentClient.prototype).send;
+  const ddb = { send: vi.fn((command) => baseSend.call(tableClient, command)) };
+  const SHA1 = '0123456789abcdef0123456789abcdef01234567';
+  const SHA256 = `${SHA1}${'89abcdef'.repeat(3)}`;
+  const PREPARED = '2026-12-02T10:00:00.000Z';
+  const LATER = '2026-12-02T11:00:00.000Z';
+  const REPOS = [
+    { repo: 'acme/api', startCommit: SHA1 },
+    { repo: 'acme/web', startCommit: SHA256 },
+  ];
+  let time;
+  let store;
+  let tableName;
+
+  beforeAll(async () => {
+    requireDynamoDbLocal();
+    tableName = await createAuthTable('native-workspace');
+    store = createProcessStore({ ddb, tableName, clock: () => time });
+  });
+  afterAll(cleanup);
+  beforeEach(() => {
+    time = PREPARED;
+  });
+
+  const execution = (executionId, extra = {}) => ({
+    executionId,
+    projectId: 'p1',
+    intentId: executionId,
+    status: 'RUNNING',
+    repos: ['acme/api', 'acme/web'],
+    ...extra,
+  });
+  const native = (executionId) => execution(executionId, { engine: NATIVE_ENGINE });
+  const stored = (executionId) => store.getExecution(executionId, { consistentRead: true });
+
+  it('records the start commits of a native execution and returns the row', async () => {
+    await store.createExecution(native('e-record'));
+    time = LATER;
+    const row = await store.recordNativeWorkspace({
+      executionId: 'e-record',
+      repos: [{ ...REPOS[0], branch: 'main' }, REPOS[1]],
+    });
+    expect(row).toMatchObject({ executionId: 'e-record', engine: NATIVE_ENGINE, updatedAt: LATER });
+    expect(row.nativeWorkspace).toEqual({ repos: REPOS, preparedAt: LATER });
+    expect(await stored('e-record')).toEqual(row);
+  });
+
+  it('stores null for a repository without any commit', async () => {
+    await store.createExecution(native('e-empty'));
+    const row = await store.recordNativeWorkspace({
+      executionId: 'e-empty',
+      repos: [REPOS[0], { repo: 'acme/web', startCommit: null }],
+    });
+    expect(row.nativeWorkspace.repos[1]).toEqual({ repo: 'acme/web', startCommit: null });
+  });
+
+  it('refuses a second record and keeps the first', async () => {
+    await store.createExecution(native('e-twice'));
+    const first = await store.recordNativeWorkspace({ executionId: 'e-twice', repos: REPOS });
+    time = LATER;
+    await expect(
+      store.recordNativeWorkspace({
+        executionId: 'e-twice',
+        repos: [
+          { repo: 'acme/api', startCommit: SHA256 },
+          { repo: 'acme/web', startCommit: null },
+        ],
+      }),
+    ).rejects.toMatchObject({ name: 'ConditionalCheckFailedException' });
+    expect(await stored('e-twice')).toEqual(first);
+  });
+
+  it('refuses a platform execution and writes nothing', async () => {
+    await store.createExecution(execution('e-platform'));
+    const before = await stored('e-platform');
+    time = LATER;
+    await expect(
+      store.recordNativeWorkspace({ executionId: 'e-platform', repos: REPOS }),
+    ).rejects.toMatchObject({ name: 'ConditionalCheckFailedException' });
+    const after = await stored('e-platform');
+    expect(after).toEqual(before);
+    expect(after).not.toHaveProperty('nativeWorkspace');
+  });
+
+  it('refuses an execution that does not exist and creates no row', async () => {
+    await expect(
+      store.recordNativeWorkspace({ executionId: 'e-absent', repos: REPOS }),
+    ).rejects.toMatchObject({ name: 'ConditionalCheckFailedException' });
+    expect(await stored('e-absent')).toBeNull();
+  });
+
+  it('refuses a missing execution id like every other write', async () => {
+    await expect(
+      store.recordNativeWorkspace({ executionId: undefined, repos: REPOS }),
+    ).rejects.toMatchObject({ name: 'InvalidExecutionIdError' });
+    expect(await stored(undefined)).toBeNull();
+  });
+
+  it.each([
+    ['no repository', []],
+    ['repositories that are not a list', { repo: 'acme/api', startCommit: SHA1 }],
+    ['an entry that is not an object', [null]],
+    ['an abbreviated commit id', [{ repo: 'acme/api', startCommit: SHA1.slice(0, 7) }]],
+    ['an upper-case commit id', [{ repo: 'acme/api', startCommit: SHA1.toUpperCase() }]],
+    ['a branch name for a commit id', [{ repo: 'acme/api', startCommit: 'main' }]],
+    ['no commit id', [{ repo: 'acme/api' }]],
+    ['an empty repository id', [{ repo: '', startCommit: SHA1 }]],
+    ['a repository named twice', [REPOS[0], { repo: 'acme/api', startCommit: null }]],
+  ])('throws on %s before any write', async (_label, repos) => {
+    ddb.send.mockClear();
+    await expect(store.recordNativeWorkspace({ executionId: 'e-invalid', repos })).rejects.toThrow(
+      /^(repos|repo|startCommit) /,
+    );
+    expect(ddb.send).not.toHaveBeenCalled();
+  });
+
+  describe('the methodology install record', () => {
+    const SOURCES = [
+      { repository: 'https://github.com/awslabs/aidlc-workflows', ref: 'v2.11.5', commit: SHA1 },
+      { provider: 'github', repository: 'acme/aidlc-plugin', ref: null, commit: SHA256 },
+    ];
+    const INSTALL = { id: 'aidlc', version: '2.11.5', sources: SOURCES };
+    const installWith = (source) => ({ ...INSTALL, sources: [{ ...SOURCES[0], ...source }] });
+
+    // A native execution whose checkouts are recorded: the only row the
+    // install record is written to.
+    const prepared = async (executionId) => {
+      await store.createExecution(native(executionId));
+      return store.recordNativeWorkspace({ executionId, repos: REPOS });
+    };
+
+    it('records the install once the checkouts are recorded and returns the row', async () => {
+      const before = await prepared('e-install');
+      time = LATER;
+      const row = await store.recordNativeInstall({ executionId: 'e-install', install: INSTALL });
+      expect(row).toEqual({
+        ...before,
+        updatedAt: LATER,
+        nativeInstall: { ...INSTALL, installedAt: LATER },
+      });
+      expect(await stored('e-install')).toEqual(row);
+    });
+
+    it('refuses a second record and keeps the first', async () => {
+      await prepared('e-install-twice');
+      const first = await store.recordNativeInstall({
+        executionId: 'e-install-twice',
+        install: INSTALL,
+      });
+      time = LATER;
+      await expect(
+        store.recordNativeInstall({
+          executionId: 'e-install-twice',
+          install: { ...INSTALL, version: '2.11.6', sources: [SOURCES[0]] },
+        }),
+      ).rejects.toMatchObject({ name: 'ConditionalCheckFailedException' });
+      expect(await stored('e-install-twice')).toEqual(first);
+    });
+
+    it('refuses a platform execution and writes nothing', async () => {
+      await store.createExecution(execution('e-install-platform'));
+      // The store never gives a platform execution the workspace record, so it
+      // is put on the row directly: the engine alone must refuse the install.
+      await ddb.send(
+        new UpdateCommand({
+          TableName: tableName,
+          Key: executionMetaKey('e-install-platform'),
+          UpdateExpression: 'SET nativeWorkspace = :workspace',
+          ExpressionAttributeValues: { ':workspace': { repos: REPOS, preparedAt: PREPARED } },
+        }),
+      );
+      const before = await stored('e-install-platform');
+      expect(before.nativeWorkspace.repos).toEqual(REPOS);
+      time = LATER;
+      await expect(
+        store.recordNativeInstall({ executionId: 'e-install-platform', install: INSTALL }),
+      ).rejects.toMatchObject({ name: 'ConditionalCheckFailedException' });
+      const after = await stored('e-install-platform');
+      expect(after).toEqual(before);
+      expect(after).not.toHaveProperty('nativeInstall');
+    });
+
+    it('refuses a native execution whose checkouts are not recorded', async () => {
+      await store.createExecution(native('e-install-early'));
+      const before = await stored('e-install-early');
+      time = LATER;
+      await expect(
+        store.recordNativeInstall({ executionId: 'e-install-early', install: INSTALL }),
+      ).rejects.toMatchObject({ name: 'ConditionalCheckFailedException' });
+      const after = await stored('e-install-early');
+      expect(after).toEqual(before);
+      expect(after).not.toHaveProperty('nativeInstall');
+    });
+
+    it('refuses an execution that does not exist and creates no row', async () => {
+      await expect(
+        store.recordNativeInstall({ executionId: 'e-install-absent', install: INSTALL }),
+      ).rejects.toMatchObject({ name: 'ConditionalCheckFailedException' });
+      expect(await stored('e-install-absent')).toBeNull();
+    });
+
+    it.each([
+      ['no install', undefined],
+      ['an install that is not an object', [INSTALL]],
+      ['an unknown key', { ...INSTALL, installedAt: PREPARED }],
+      ['an unknown key in a source', installWith({ branch: 'main' })],
+      ['an id with upper case', { ...INSTALL, id: 'AIDLC' }],
+      ['an empty id', { ...INSTALL, id: '' }],
+      ['an over-long id', { ...INSTALL, id: 'a'.repeat(65) }],
+      ['no version', { id: INSTALL.id, sources: SOURCES }],
+      ['an over-long version', { ...INSTALL, version: '1'.repeat(101) }],
+      ['a version with a control character', { ...INSTALL, version: '2.11.5\n' }],
+      ['no sources', { ...INSTALL, sources: [] }],
+      ['sources that are not a list', { ...INSTALL, sources: SOURCES[0] }],
+      ['too many sources', { ...INSTALL, sources: Array(51).fill(SOURCES[0]) }],
+      ['a source that is not an object', { ...INSTALL, sources: [null] }],
+      ['an empty provider', installWith({ provider: '' })],
+      ['a provider that is not a string', installWith({ provider: null })],
+      ['an empty repository', installWith({ repository: '' })],
+      ['an over-long repository', installWith({ repository: 'r'.repeat(501) })],
+      ['a ref with a space', installWith({ ref: 'release 1' })],
+      ['a ref with a control character', installWith({ ref: 'main\u0000' })],
+      ['an empty ref', installWith({ ref: '' })],
+      ['an over-long ref', installWith({ ref: 'r'.repeat(256) })],
+      ['no ref', { ...INSTALL, sources: [{ repository: 'acme/aidlc', commit: SHA1 }] }],
+      ['an abbreviated commit id', installWith({ commit: SHA1.slice(0, 7) })],
+      ['an upper-case commit id', installWith({ commit: SHA1.toUpperCase() })],
+      ['no commit id', installWith({ commit: null })],
+    ])('throws on %s before any write', async (_label, install) => {
+      ddb.send.mockClear();
+      await expect(
+        store.recordNativeInstall({ executionId: 'e-install-invalid', install }),
+      ).rejects.toThrow(
+        /^(install|id|version|sources|source|provider|repository|ref|commit) must /,
+      );
+      expect(ddb.send).not.toHaveBeenCalled();
+    });
+
+    it('accepts every part at its limit', async () => {
+      await prepared('e-install-limits');
+      const install = {
+        id: 'a'.repeat(64),
+        version: 'v'.repeat(100),
+        sources: Array.from({ length: 50 }, (_unused, index) => ({
+          repository: `${'r'.repeat(497)}${String(index).padStart(3, '0')}`,
+          ref: 'r'.repeat(255),
+          commit: SHA256,
+        })),
+      };
+      const row = await store.recordNativeInstall({ executionId: 'e-install-limits', install });
+      expect(row.nativeInstall).toEqual({ ...install, installedAt: PREPARED });
+    });
   });
 });

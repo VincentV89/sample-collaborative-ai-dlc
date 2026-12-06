@@ -7,13 +7,15 @@
 #
 # Build context is the repo `lambda/` dir (so the image can COPY both the
 # agentcore package and the shared/ helpers it imports via ../shared).
-FROM public.ecr.aws/docker/library/node:24.19.0-slim@sha256:a9f5f7c91a432850b2a8a7797adf5eadb6c733ceed61167806cee7ea7fbc29df
+FROM public.ecr.aws/docker/library/node:24.22.3-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0
 
+# Security updates first: the pinned base can lag Debian's security fixes.
 # Base tools: git (workspace checkout), curl/unzip/xz (CLI and managed-tool
 # archives), jq, procps, bubblewrap/socat/ripgrep/util-linux (SRT),
 # python3 (bare-`python`/`python3` MCP servers; `python`→`python3` symlink so
 # both resolve — uv/uvx manage their own Python separately).
 RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates git curl unzip xz-utils jq procps python3 bubblewrap socat ripgrep util-linux \
     && ln -sf /usr/bin/python3 /usr/local/bin/python \
     && rm -rf /var/lib/apt/lists/*
@@ -38,6 +40,12 @@ RUN if [ "$TARGETARCH" = "amd64" ]; then arch=x86_64 sha="$KIRO_CLI_SHA256_AMD64
     && ln -sf /opt/kiro/bin/kiro-cli /usr/local/bin/kiro-cli \
     && kiro-cli --version | grep -F "${KIRO_CLI_VERSION}" \
     && rm -rf /root/.local /tmp/kiro-cli /tmp/kiro-cli.zip
+# The npm bundled with the Node base lags npm's own releases and their
+# bundled dependency fixes; the runtime keeps npm/npx for MCP servers.
+ARG NPM_VERSION=11.21.3
+RUN npm install -g --no-fund --no-audit "npm@${NPM_VERSION}" \
+    && npm --version | grep -Fx "${NPM_VERSION}" \
+    && npm cache clean --force
 ARG CLAUDE_CODE_VERSION=2.1.296
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && claude --version | grep -F "${CLAUDE_CODE_VERSION}" \
@@ -66,9 +74,11 @@ RUN npm install -g @openai/codex@${CODEX_VERSION} \
 # They shell out to `bunx eslint`/`bunx tsc` against the workspace checkout, so
 # the binary must be on PATH for the script-kind sensor runner. Document-shape
 # sensors run in-process (no bun) — this is only for the code-quality axis.
-ARG BUN_VERSION=1.4.0
-ARG BUN_SHA256_ARM64=4b1a332ee861983eb93bcfe6f770fff94e3e31b2c388bdaea3c8ed35e58eed0e
-ARG BUN_SHA256_AMD64=2d03fb5fb83ac8b567aca0a281b2ce1a1a19d488f56c2968d88c3f25e92fe452
+# Keep it at 1.4.4 or newer: that is the minimum AI-DLC names for running its
+# tools from a copy install, and the first release without CVE-2026-111497.
+ARG BUN_VERSION=1.4.5
+ARG BUN_SHA256_ARM64=18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84
+ARG BUN_SHA256_AMD64=94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb
 RUN if [ "$TARGETARCH" = "amd64" ]; then arch=x64 sha="$BUN_SHA256_AMD64"; else arch=aarch64 sha="$BUN_SHA256_ARM64"; fi \
     && mkdir -p /opt/bun/bin \
     && curl -fsSLo /tmp/bun.zip \
@@ -86,9 +96,9 @@ RUN if [ "$TARGETARCH" = "amd64" ]; then arch=x64 sha="$BUN_SHA256_AMD64"; else 
 # `uvx mcp-server-fetch`). Custom MCP servers configured per-project/globally
 # may reference it, and the mcp-validator allows `uv`/`uvx` as bare commands, so
 # the binaries must be on PATH.
-ARG UV_VERSION=0.12.6
-ARG UV_SHA256_ARM64=d58030acd26159499ac82f32da12d1b3c12a3a1bfc414232d9082070c03e128d
-ARG UV_SHA256_AMD64=8681d8921e7d520fb368991dcf5f9c1905b80f5bf2a265a0ed085c8d8e342477
+ARG UV_VERSION=0.13.9
+ARG UV_SHA256_ARM64=0797542018e541a9288855df555c8077eed06f7a47d206362030480e8ecc9f3d
+ARG UV_SHA256_AMD64=a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5
 RUN if [ "$TARGETARCH" = "amd64" ]; then arch=x86_64 sha="$UV_SHA256_AMD64"; else arch=aarch64 sha="$UV_SHA256_ARM64"; fi \
     && mkdir -p /opt/uv/bin \
     && curl -fsSLo /tmp/uv.tar.gz \
@@ -105,9 +115,11 @@ RUN if [ "$TARGETARCH" = "amd64" ]; then arch=x86_64 sha="$UV_SHA256_AMD64"; els
 # MarkItDown — agents can extract PDF, DOCX, and XLSX content on demand with
 # one CLI. Keep its format dependencies isolated from system Python and omit
 # the optional cloud, audio, and other document converters.
+# soupsieve (via beautifulsoup4) needs >= 4.0 for its security fixes; it
+# requires Python >= 3.11.5, which Debian 13's python3 provides.
 ARG MARKITDOWN_VERSION=0.1.8
 RUN uv venv --python /usr/bin/python3 /opt/markitdown \
-    && uv pip install --python /opt/markitdown/bin/python --no-cache "markitdown[pdf,docx,xlsx]==${MARKITDOWN_VERSION}" \
+    && uv pip install --python /opt/markitdown/bin/python --no-cache "markitdown[pdf,docx,xlsx]==${MARKITDOWN_VERSION}" "soupsieve>=4.0" \
     && ln -s /opt/markitdown/bin/markitdown /usr/local/bin/markitdown
 
 # Pre-create the application directories before COPY --chmod writes into them.
@@ -135,6 +147,20 @@ COPY --chown=node:node shared/ /opt/shared/
 # @aws-sdk deps upward from /opt/shared — never into /opt/agentcore/node_modules
 # where they are installed. Symlink so the shared helpers see the same deps.
 RUN ln -s /opt/agentcore/node_modules /opt/shared/node_modules
+
+# Optional OS package refresh (Terraform os_packages_epoch). A local build
+# cache keeps the upgrade layer above from its first build; a new epoch reruns
+# only this last layer, so the tool and dependency layers stay cached. Without
+# an epoch (CI and pre-built images) the step does nothing.
+ARG OS_PACKAGES_EPOCH=""
+RUN if [ -n "${OS_PACKAGES_EPOCH}" ]; then \
+        echo "Refreshing OS packages for epoch ${OS_PACKAGES_EPOCH}" \
+        && apt-get update \
+        && apt-get upgrade -y --no-install-recommends \
+        && apt-get clean \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+LABEL aidlc.os-packages-epoch="${OS_PACKAGES_EPOCH}"
 
 WORKDIR /mnt/workspace
 USER node

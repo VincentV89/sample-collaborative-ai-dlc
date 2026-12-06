@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -7,6 +7,47 @@ import test from 'node:test';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const read = (path) => readFileSync(join(root, path), 'utf8');
 const count = (text, pattern) => text.match(pattern)?.length ?? 0;
+
+test('application SDK IDs opt out of Powertools rewriting in every Lambda environment', () => {
+  let checked = 0;
+  for (const path of readdirSync(join(root, 'terraform/modules'), { recursive: true })) {
+    if (!path.endsWith('.tf')) continue;
+    const source = read(`terraform/modules/${path}`);
+    // Includes inline Lambda maps and the shared users/intents/cognito maps.
+    for (const [, environment] of source.matchAll(
+      /(?:environment_variables|\w+_environment)\s*=\s*(?:merge\()?\{([\s\S]*?)^\s*\}/gm,
+    )) {
+      if (!environment.includes('AWS_SDK_UA_APP_ID')) continue;
+      checked += 1;
+      assert.match(
+        environment,
+        /POWERTOOLS_SDK_UA_APP_ID_DISABLED\s*=\s*"true"/,
+        `${path} must preserve its application ID at Powertools import time`,
+      );
+    }
+  }
+  assert.ok(checked >= 40, `Expected the platform's Lambda environments, found ${checked}`);
+  assert.ok(
+    !read('terraform/main.tf').includes('/PTEnv/'),
+    'The old marker workaround must be removed',
+  );
+});
+
+test('version selection is enabled by default and explicit deployment overrides remain authoritative', () => {
+  for (const path of ['terraform/variables.tf', 'terraform/modules/api/lambda/variables.tf']) {
+    assert.match(
+      read(path),
+      /variable "aidlc_release_pinning" \{[^}]*default\s+= "on"/,
+      `${path} must enable prepared versions by default`,
+    );
+  }
+  assert.match(read('terraform/main.tf'), /aidlc_release_pinning\s+= var\.aidlc_release_pinning/);
+  assert.match(
+    read('.github/workflows/deploy-demo.yml'),
+    /if \[\[ -n "\$AIDLC_RELEASE_PINNING" \]\]; then[\s\S]*?hcl_string "\$AIDLC_RELEASE_PINNING"/,
+  );
+});
+
 const resourceBlocks = (text, resourceType) => {
   const pattern = new RegExp(`resource "${resourceType}" "([^"]+)" \\{`, 'g');
   return [...text.matchAll(pattern)].map((match) => {
@@ -47,9 +88,15 @@ const dynamodbCallerRoles = (text) =>
     ...new Set(
       resourceBlocks(text, 'aws_iam_role_policy')
         .filter(({ body }) => body.includes('"dynamodb:'))
-        .flatMap(({ body }) =>
-          [...body.matchAll(/aws_iam_role\.([^.]+)\./g)].map((match) => match[1]),
-        ),
+        .flatMap(({ body }) => {
+          const roleMapName = body.match(/for_each\s*=\s*local\.(\w+)/)?.[1];
+          const roleMap = roleMapName
+            ? (text.match(new RegExp(`\\b${roleMapName}\\s*=\\s*\\{[^}]*\\}`))?.[0] ?? '')
+            : '';
+          return [...`${body}\n${roleMap}`.matchAll(/aws_iam_role\.([^.]+)\./g)].map(
+            (match) => match[1],
+          );
+        }),
     ),
   ].toSorted();
 const kmsAuthorizedRoles = (text) =>
@@ -59,10 +106,10 @@ const kmsAuthorizedRoles = (text) =>
 
 test('all DynamoDB tables support CMK encryption and durable tables are recoverable', () => {
   const applicationTables = read('terraform/modules/data/dynamodb/main.tf');
-  assert.equal(count(applicationTables, /resource "aws_dynamodb_table"/g), 10);
-  assert.equal(count(applicationTables, /server_side_encryption \{/g), 10);
-  assert.equal(count(applicationTables, /deletion_protection_enabled/g), 8);
-  assert.equal(count(applicationTables, /point_in_time_recovery/g), 8);
+  assert.equal(count(applicationTables, /resource "aws_dynamodb_table"/g), 12);
+  assert.equal(count(applicationTables, /server_side_encryption \{/g), 12);
+  assert.equal(count(applicationTables, /deletion_protection_enabled/g), 10);
+  assert.equal(count(applicationTables, /point_in_time_recovery/g), 10);
 
   const integrationTables = read('terraform/modules/git/main.tf');
   assert.equal(count(integrationTables, /resource "aws_dynamodb_table"/g), 4);
@@ -87,13 +134,99 @@ test('Neptune and production S3 resources resist accidental deletion', () => {
     neptune,
     /final_snapshot_identifier\s+= var\.skip_final_snapshot \? null : "\$\{trim\(substr\(var\.name_prefix, 0, 39\), "-"\)\}-neptune-final-\$\{random_id\.final_snapshot_suffix\[0\]\.hex\}"/,
   );
-  assert.doesNotMatch(neptune, /storage_encrypted/);
 
   const s3 = read('terraform/modules/data/s3/main.tf');
   assert.equal(count(s3, /force_destroy = var\.environment != "prod"/g), 3);
 
   const frontend = read('terraform/modules/frontend/main.tf');
   assert.equal(count(frontend, /force_destroy = var\.environment != "prod"/g), 1);
+});
+
+test('new Neptune clusters are encrypted without replacing an existing cluster', () => {
+  const neptune = read('terraform/modules/data/neptune/main.tf');
+  assert.match(
+    neptune,
+    /resource "aws_neptune_cluster" "main" \{[\s\S]*?storage_encrypted = true[\s\S]*?kms_key_arn\s+= var\.kms_key_arn != "" \? var\.kms_key_arn : null[\s\S]*?lifecycle \{\s*ignore_changes = \[storage_encrypted, kms_key_arn\]\s*\}/,
+  );
+  assert.match(
+    read('terraform/modules/data/neptune/variables.tf'),
+    /variable "kms_key_arn"[\s\S]*?default\s+= ""/,
+  );
+  assert.match(
+    moduleBlock(read('terraform/main.tf'), 'neptune'),
+    /kms_key_arn\s+= var\.kms_key_arn/,
+  );
+});
+
+test('the Neptune instance class is configurable without changing existing instances', () => {
+  const variables = read('terraform/variables.tf');
+  assert.match(
+    variables,
+    /variable "neptune_instance_class" \{[\s\S]*?default\s+= "db\.t3\.medium"\s+validation \{/,
+  );
+  assert.match(variables, /variable "neptune_apply_immediately" \{[\s\S]*?default\s+= false\s*\}/);
+  const neptune = moduleBlock(read('terraform/main.tf'), 'neptune');
+  assert.match(neptune, /instance_class\s+= var\.neptune_instance_class/);
+  assert.match(neptune, /apply_immediately\s+= var\.neptune_apply_immediately/);
+});
+
+test('the OS package epoch reaches every image build and refreshes only the last layer', () => {
+  for (const path of [
+    'terraform/variables.tf',
+    'terraform/modules/compute/agentcore/variables.tf',
+    'terraform/modules/realtime/yjs-server/variables.tf',
+  ]) {
+    const variable = read(path).match(/variable "os_packages_epoch" \{[\s\S]*?\n\}/)?.[0];
+    assert.ok(variable, `${path} must declare os_packages_epoch`);
+    assert.match(variable, /default\s+= ""\s+nullable\s+= false/);
+    assert.ok(variable.includes('regex("^[A-Za-z0-9._:-]{0,64}$", var.os_packages_epoch)'), path);
+  }
+  const main = read('terraform/main.tf');
+  for (const name of ['agentcore', 'yjs_server']) {
+    assert.match(moduleBlock(main, name), /os_packages_epoch\s+= var\.os_packages_epoch/);
+  }
+  assert.match(
+    read('terraform/outputs.tf'),
+    /output "os_packages_epoch" \{[^}]*value\s+= var\.os_packages_epoch/,
+  );
+  assert.match(
+    read('terraform/outputs.tf'),
+    /output "prebuilt_images" \{[^}]*var\.agentcore_image_tag == null[^}]*var\.yjs_image_tag == null/,
+  );
+  // The module tests override the builds, so only this guards their inputs.
+  for (const [path, name, prefix] of [
+    ['terraform/modules/compute/agentcore/main.tf', 'agentcore_docker_build', 'agentcore'],
+    ['terraform/modules/compute/agentcore/main.tf', 'agentcore_docker_build_amd64', 'agentcore'],
+    ['terraform/modules/realtime/yjs-server/main.tf', 'yjs_docker_build', 'yjs'],
+  ]) {
+    const block = moduleBlock(read(path), name);
+    assert.match(block, new RegExp(`build_args\\s+= local\\.${prefix}_build_args\\n`), name);
+    assert.match(block, new RegExp(`dir_sha = local\\.${prefix}_build_sha\\n`), name);
+  }
+  for (const [path, upgrade] of [
+    ['lambda/agentcore/Dockerfile', 'apt-get upgrade'],
+    ['lambda/yjs-server/Dockerfile', 'apk upgrade'],
+  ]) {
+    const dockerfile = read(path);
+    const runs = dockerfile.split(/^RUN /m).slice(1);
+    const refresh = runs.at(-1);
+    // Last RUN, so a new epoch leaves the tool and dependency layers cached.
+    assert.ok(refresh.includes('${OS_PACKAGES_EPOCH}') && refresh.includes(upgrade), path);
+    // Without an epoch (CI, pre-built images) the layer must not change anything.
+    assert.ok(
+      refresh.startsWith('if [ -n "${OS_PACKAGES_EPOCH}" ]; then'),
+      `${path} must skip the refresh without an epoch`,
+    );
+    assert.ok(
+      dockerfile.search(/^ARG OS_PACKAGES_EPOCH=""$/m) < dockerfile.lastIndexOf('\nRUN '),
+      path,
+    );
+    assert.ok(
+      dockerfile.lastIndexOf('\nRUN ') < dockerfile.search(/^USER /m),
+      `${path} must refresh as root`,
+    );
+    assert.match(dockerfile, /^LABEL aidlc\.os-packages-epoch="\$\{OS_PACKAGES_EPOCH\}"$/m);
+  }
 });
 
 test('root KMS configuration accepts existing keys without owning their lifecycle', () => {
@@ -192,6 +325,42 @@ test('lambda_vpc_scope all places every Lambda in private subnets', () => {
   );
 });
 
+test('every Lambda module log group expires its events', () => {
+  const paths = readdirSync(join(root, 'terraform/modules'), { recursive: true })
+    .filter((path) => path.endsWith('.tf'))
+    .map((path) => `terraform/modules/${path}`);
+  const missing = paths.flatMap((path) =>
+    lambdaModuleBlocks(read(path))
+      .filter(
+        (block) =>
+          !/^\s*cloudwatch_logs_retention_in_days\s+= var\.environment == "prod" \? 30 : 7$/m.test(
+            block,
+          ),
+      )
+      .map((block) => `${path}: ${block.match(/^module "([^"]+)"/)[1]}`),
+  );
+  assert.ok(paths.length > 0);
+  assert.deepEqual(missing, [], 'Lambda modules without a log retention period');
+});
+
+test('VPC flow logs are opt-in and wired to the networking module', () => {
+  const variables = read('terraform/variables.tf');
+  assert.match(variables, /variable "enable_vpc_flow_logs" \{[^}]*\bdefault\s+= false\n/);
+  assert.match(
+    read('terraform/modules/networking/variables.tf'),
+    /variable "enable_vpc_flow_logs" \{[^}]*\bdefault\s+= false\n/,
+  );
+  assert.match(
+    moduleBlock(read('terraform/main.tf'), 'networking'),
+    /enable_vpc_flow_logs\s+= var\.enable_vpc_flow_logs/,
+  );
+  // New managed installations start from the example tfvars.
+  assert.match(
+    read('terraform/environments/dev.tfvars.example'),
+    /^enable_vpc_flow_logs\s+= false$/m,
+  );
+});
+
 test('optional WAF protects CloudFront, API Gateway, and Cognito', () => {
   const variables = read('terraform/variables.tf');
   assert.match(variables, /variable "enable_waf"[\s\S]*?default\s+= false/);
@@ -211,19 +380,19 @@ test('optional WAF protects CloudFront, API Gateway, and Cognito', () => {
   }
   assert.match(waf, /resource "aws_wafv2_ip_set" "cloudfront_allowlist"/);
 
-  const root = read('terraform/main.tf');
+  const rootMain = read('terraform/main.tf');
   assert.match(
-    moduleBlock(root, 'waf'),
+    moduleBlock(rootMain, 'waf'),
     /source\s+= "\.\/modules\/security\/waf"[\s\S]*?aws\.us_east_1 = aws\.us_east_1[\s\S]*?enabled\s+= var\.enable_waf/,
   );
-  assert.match(moduleBlock(root, 'auth'), /waf_enabled\s+= var\.enable_waf/);
-  assert.match(moduleBlock(root, 'api'), /waf_enabled\s+= var\.enable_waf/);
+  assert.match(moduleBlock(rootMain, 'auth'), /waf_enabled\s+= var\.enable_waf/);
+  assert.match(moduleBlock(rootMain, 'api'), /waf_enabled\s+= var\.enable_waf/);
   assert.match(
-    moduleBlock(root, 'waf'),
+    moduleBlock(rootMain, 'waf'),
     /cloudfront_origin_secret\s+= module\.frontend\.cloudfront_origin_secret/,
   );
-  assert.match(moduleBlock(root, 'api'), /web_acl_arn\s+= module\.waf\.regional_web_acl_arn/);
-  assert.match(moduleBlock(root, 'auth'), /web_acl_arn\s+= module\.waf\.regional_web_acl_arn/);
+  assert.match(moduleBlock(rootMain, 'api'), /web_acl_arn\s+= module\.waf\.regional_web_acl_arn/);
+  assert.match(moduleBlock(rootMain, 'auth'), /web_acl_arn\s+= module\.waf\.regional_web_acl_arn/);
   assert.equal(
     [...waf.matchAll(/^resource "aws_wafv2_web_acl" "/gm)].length,
     2,
@@ -256,6 +425,51 @@ test('optional WAF protects CloudFront, API Gateway, and Cognito', () => {
   assert.match(example, /^enable_waf\s+= false$/m);
 });
 
+test('Azure Repos connection requests reach the Lambda under the frontend /api prefix', () => {
+  const routes = read('terraform/modules/api/routes.tf');
+  const provider = resourceBlocks(routes, 'aws_api_gateway_resource').find(
+    ({ name }) => name === 'azure_devops',
+  );
+  assert.match(provider.body, /parent_id\s+= aws_api_gateway_resource\.api\.id/);
+  assert.match(provider.body, /path_part\s+= "azure-devops"/);
+
+  const callbackPost = resourceBlocks(routes, 'aws_api_gateway_method').find(
+    ({ name }) => name === 'azure_devops_callback_post',
+  );
+  assert.ok(callbackPost, 'the frontend posts long Entra codes to the public callback');
+  assert.match(
+    callbackPost.body,
+    /resource_id\s+= aws_api_gateway_resource\.azure_devops_callback\.id/,
+  );
+  assert.match(callbackPost.body, /http_method\s+= "POST"/);
+  assert.match(callbackPost.body, /authorization\s+= "NONE"/);
+
+  const deployment = read('terraform/modules/api/main.tf');
+  assert.match(deployment, /aws_api_gateway_integration\.azure_devops_callback_post\.id,/);
+  assert.match(deployment, /aws_api_gateway_resource\.azure_devops\.parent_id,/);
+  assert.doesNotMatch(deployment, /aws_api_gateway_resource\.azure_devops\.path\b/);
+
+  const permission = resourceBlocks(routes, 'aws_lambda_permission').find(
+    ({ name }) => name === 'azure_devops',
+  );
+  assert.equal(
+    permission.body.match(/source_arn\s+= "([^"]+)"/)?.[1],
+    '${aws_api_gateway_rest_api.main.execution_arn}/*/*',
+  );
+});
+
+test('the frontend distribution sends security headers with the application shell', () => {
+  const frontend = read('terraform/modules/frontend/main.tf');
+  assert.match(
+    frontend,
+    /data "aws_cloudfront_response_headers_policy" "security_headers" \{\s*name = "Managed-SecurityHeadersPolicy"\s*\}/,
+  );
+  assert.match(
+    frontend,
+    /default_cache_behavior \{[\s\S]*?response_headers_policy_id = data\.aws_cloudfront_response_headers_policy\.security_headers\.id[\s\S]*?function_association \{/,
+  );
+});
+
 test('DynamoDB CMK access covers deployment and every runtime caller', () => {
   const runtimePolicy = read('terraform/modules/security/dynamodb-kms-runtime-access/main.tf');
   for (const action of [
@@ -283,11 +497,15 @@ test('DynamoDB CMK access covers deployment and every runtime caller', () => {
     // main.tf but optional Lambda roles are declared beside their Lambdas.
     const source =
       path === 'terraform/modules/compute/agentcore/main.tf'
-        ? ['main.tf', 'mcp-gateway.tf']
+        ? ['main.tf', 'mcp-gateway.tf', 'engine-data.tf']
             .map((file) => read(`terraform/modules/compute/agentcore/${file}`))
             .join('\n')
             .replaceAll('[0]', '')
-        : read(path);
+        : path === 'terraform/modules/api/lambda/main.tf'
+          ? ['main.tf', 'membership.tf', 'user-access-cleanup.tf']
+              .map((file) => read(`terraform/modules/api/lambda/${file}`))
+              .join('\n')
+          : read(path);
     assert.deepEqual(
       kmsAuthorizedRoles(source),
       dynamodbCallerRoles(source),
@@ -305,16 +523,50 @@ test('DynamoDB CMK access covers deployment and every runtime caller', () => {
   ]) {
     assert.match(moduleBlock(rootMain, moduleName), /kms_key_arn\s+= var\.kms_key_arn/);
   }
+  // Standalone workers now also read the encrypted canonical access table.
   const yjsScaling = read('terraform/modules/realtime/yjs-server/scaling.tf');
   assert.match(
     moduleBlock(yjsScaling, 'dynamodb_kms_runtime_access'),
-    /kms_key_arn\s+= var\.scaling\.cluster_enabled \? var\.kms_key_arn : ""/,
+    /kms_key_arn\s+= var\.kms_key_arn/,
   );
 
   const prerequisites = read('docs/getting-started/prerequisites.md');
   assert.match(prerequisites, /deployment principal needs `kms:DescribeKey`/);
   assert.match(prerequisites, /`kms:CreateGrant` additionally restricted/);
   assert.match(prerequisites, /service-principal grant to DynamoDB alone is not sufficient/);
+});
+
+test('legacy history readers have membership table, KMS and migration deployment wiring', () => {
+  const source = read('terraform/modules/api/lambda/main.tf');
+  const membership = read('terraform/modules/api/lambda/membership.tf');
+  const readers = membership.match(/\bmembership_readers\s*=\s*\{[^}]*\}/)?.[0];
+  assert.ok(readers, 'membership reader role map is missing');
+  const readerRoles = [...readers.matchAll(/aws_iam_role\.([^.]+)\.id/g)].map((match) => match[1]);
+  const kmsRoles = kmsAuthorizedRoles(source);
+  let checked = 0;
+  for (const block of lambdaModuleBlocks(source)) {
+    const workspace = block.match(
+      /path\s*=\s*"\$\{path\.module\}\/\.\.\/\.\.\/\.\.\/\.\.\/lambda\/([^"]+)"/,
+    )?.[1];
+    if (!workspace || !read(`lambda/${workspace}/index.js`).includes('authorizeLegacy')) continue;
+    const role = block.match(/lambda_role\s*=\s*aws_iam_role\.([^.]+)\.arn/)?.[1];
+    assert.ok(readerRoles.includes(role), `${workspace}: ${role} needs membership read access`);
+    assert.ok(kmsRoles.includes(role), `${workspace}: ${role} needs DynamoDB KMS access`);
+    assert.match(block, /ACCESS_TABLE\s*=\s*var\.access_table_name/, workspace);
+    assert.match(block, /depends_on\s*=\s*\[aws_lambda_invocation\.membership_copy\]/, workspace);
+    checked++;
+  }
+  assert.equal(checked, 10, 'all legacy Lambda workspaces in this module must be checked');
+});
+
+test('membership cutover reports source differences after deployment and defers graph cleanup', () => {
+  const source = read('terraform/membership.tf');
+  const invocations = resourceBlocks(source, 'aws_lambda_invocation');
+  assert.equal(invocations.length, 1);
+  assert.equal(invocations[0].name, 'membership_report');
+  assert.match(invocations[0].body, /action\s*=\s*"report"/);
+  assert.match(invocations[0].body, /depends_on\s*=\s*\[module\.lambda,\s*module\.api\]/);
+  assert.doesNotMatch(source, /action\s*=\s*"cleanup"/);
 });
 
 test('teardown covers every protected data store and cannot automate production', () => {
@@ -382,4 +634,87 @@ test('the AgentCore runtime role cannot assume roles', () => {
     runtimePolicy.body,
     /\{\s*(?:#[^\n]*\n\s*)*Effect\s+= "Deny"\s+Action\s+= \["sts:AssumeRole"\]\s+Resource\s+= "\*"\s*\}/,
   );
+});
+
+test('VPC Block Public Access exclusions are opt-in and scoped to the private and NAT subnets', () => {
+  const rootVariables = read('terraform/variables.tf');
+  assert.match(
+    rootVariables,
+    /variable "vpc_block_public_access_exclusion"[\s\S]*?default\s+= false/,
+  );
+
+  const networking = read('terraform/modules/networking/main.tf');
+  const exclusions = Object.fromEntries(
+    resourceBlocks(networking, 'aws_vpc_block_public_access_exclusion').map(({ name, body }) => [
+      name,
+      body,
+    ]),
+  );
+  assert.deepEqual(Object.keys(exclusions).toSorted(), ['nat', 'private']);
+  for (const body of Object.values(exclusions)) assert.doesNotMatch(body, /vpc_id/);
+
+  const { private: privateExclusion, nat: natExclusion } = exclusions;
+  // One exclusion per private subnet, created or existing.
+  assert.match(
+    privateExclusion,
+    /count\s+= var\.vpc_block_public_access_exclusion \? length\(local\.private_subnet_ids\) : 0/,
+  );
+  assert.match(privateExclusion, /subnet_id\s+= local\.private_subnet_ids\[count\.index\]/);
+  assert.match(
+    networking,
+    /private_subnet_ids\s+= local\.create_vpc \? aws_subnet\.private\[\*\]\.id : var\.existing_private_subnet_ids/,
+  );
+  assert.match(privateExclusion, /internet_gateway_exclusion_mode = "allow-bidirectional"/);
+
+  // Bidirectional mode also blocks the NAT gateways: their subnets get an
+  // egress-only exclusion, never a bidirectional one.
+  assert.match(
+    natExclusion,
+    /count\s+= var\.vpc_block_public_access_exclusion \? length\(aws_nat_gateway\.main\) : 0/,
+  );
+  assert.match(natExclusion, /subnet_id\s+= aws_nat_gateway\.main\[count\.index\]\.subnet_id/);
+  assert.match(natExclusion, /internet_gateway_exclusion_mode = "allow-egress"/);
+
+  // The VPC origin attaches to the ALB and the Yjs task pulls its image through
+  // NAT, so the ALB subnets must wait for both exclusions.
+  const outputs = read('terraform/modules/networking/outputs.tf');
+  const originOutput = outputs.match(/output "vpc_origin_subnet_ids" \{[\s\S]*?^\}/m)?.[0];
+  assert.ok(originOutput, 'missing output "vpc_origin_subnet_ids"');
+  assert.match(originOutput, /aws_vpc_block_public_access_exclusion\.private/);
+  assert.match(originOutput, /aws_vpc_block_public_access_exclusion\.nat/);
+  const rootMain = read('terraform/main.tf');
+  assert.match(
+    moduleBlock(rootMain, 'yjs_server'),
+    /private_subnet_ids\s+= module\.networking\.vpc_origin_subnet_ids/,
+  );
+
+  const example = read('terraform/environments/dev.tfvars.example');
+  assert.match(example, /^vpc_block_public_access_exclusion = false$/m);
+});
+
+test('runtime grant enforcement is a separate, engine-data-gated broker rollout flag', () => {
+  const rootVariables = read('terraform/variables.tf');
+  assert.match(rootVariables, /variable "enforce_runtime_grants"[\s\S]*?default\s+= false/);
+
+  const rootMain = read('terraform/main.tf');
+  const [precondition] = resourceBlocks(rootMain, 'terraform_data').filter(
+    ({ name }) => name === 'runtime_grant_preconditions',
+  );
+  assert.ok(precondition, 'missing terraform_data "runtime_grant_preconditions"');
+  assert.match(precondition.body, /count\s+= var\.enforce_runtime_grants \? 1 : 0/);
+  assert.match(precondition.body, /condition\s+= var\.enable_engine_data\s/);
+  assert.match(
+    moduleBlock(rootMain, 'lambda'),
+    /enforce_runtime_grants\s+= var\.enforce_runtime_grants/,
+  );
+
+  const broker = moduleBlock(
+    read('terraform/modules/api/lambda/main.tf'),
+    'credential_broker_lambda',
+  );
+  assert.match(
+    broker,
+    /var\.enable_engine_data && var\.enforce_runtime_grants \? \{\s*RUNTIME_GRANTS_ENFORCED = "true"\s*\}/,
+  );
+  assert.equal(count(broker, /RUNTIME_GRANTS_ENFORCED/g), 1);
 });

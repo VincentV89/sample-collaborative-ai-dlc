@@ -1,4 +1,5 @@
 locals {
+  sessions_table_name = "${var.project_name}-sessions-${var.environment}"
   # Keep billing independent from the environment name. Capacity attributes set to
   # null are omitted by Terraform when PAY_PER_REQUEST is active.
   billing_mode   = "PAY_PER_REQUEST"
@@ -7,7 +8,8 @@ locals {
 }
 
 resource "aws_dynamodb_table" "sessions" {
-  name                        = "${var.project_name}-sessions-${var.environment}"
+  depends_on                  = [aws_dynamodb_table_item.stage_role_enforcement]
+  name                        = local.sessions_table_name
   billing_mode                = local.billing_mode
   hash_key                    = "sessionId"
   read_capacity               = local.read_capacity
@@ -439,5 +441,87 @@ resource "aws_dynamodb_table" "discussion_read_state" {
     enabled = true
   }
 
+  tags = var.tags
+}
+
+# Sessions exist on every supported release, including v1. Read their table name
+# before creating it so a new instance is recognizable even on a split plan/apply.
+data "aws_dynamodb_tables" "before_deployment" {}
+
+resource "aws_dynamodb_table_item" "stage_role_enforcement" {
+  table_name = aws_dynamodb_table.access.name
+  hash_key   = "pk"
+  range_key  = "sk"
+  item = jsonencode({
+    pk      = { S = "SETTINGS#STAGE_ROLES" }
+    sk      = { S = "CURRENT" }
+    enabled = { BOOL = !contains(data.aws_dynamodb_tables.before_deployment.names, local.sessions_table_name) }
+  })
+
+  # After initialization the platform admin owns the value.
+  lifecycle { ignore_changes = [item] }
+}
+
+# Current access and append-only permission history. Neither uses TTL.
+resource "aws_dynamodb_table" "access" {
+  name                        = "${var.project_name}-access-${var.environment}"
+  billing_mode                = local.billing_mode
+  hash_key                    = "pk"
+  range_key                   = "sk"
+  deletion_protection_enabled = var.deletion_protection
+  attribute {
+    name = "pk"
+    type = "S"
+  }
+  attribute {
+    name = "sk"
+    type = "S"
+  }
+  attribute {
+    name = "userId"
+    type = "S"
+  }
+  global_secondary_index {
+    name            = "by-user"
+    projection_type = "ALL"
+    key_schema {
+      attribute_name = "userId"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "pk"
+      key_type       = "RANGE"
+    }
+  }
+  point_in_time_recovery {
+    enabled = true
+  }
+  server_side_encryption {
+    enabled     = var.kms_key_arn != ""
+    kms_key_arn = var.kms_key_arn != "" ? var.kms_key_arn : null
+  }
+  tags = var.tags
+}
+resource "aws_dynamodb_table" "audit" {
+  name                        = "${var.project_name}-audit-${var.environment}"
+  billing_mode                = local.billing_mode
+  hash_key                    = "pk"
+  range_key                   = "sk"
+  deletion_protection_enabled = var.deletion_protection
+  attribute {
+    name = "pk"
+    type = "S"
+  }
+  attribute {
+    name = "sk"
+    type = "S"
+  }
+  point_in_time_recovery {
+    enabled = true
+  }
+  server_side_encryption {
+    enabled     = var.kms_key_arn != ""
+    kms_key_arn = var.kms_key_arn != "" ? var.kms_key_arn : null
+  }
   tags = var.tags
 }

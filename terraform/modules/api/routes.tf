@@ -117,10 +117,62 @@ resource "aws_api_gateway_resource" "admin_users_username" {
   path_part   = "{username}"
 }
 
+resource "aws_api_gateway_method" "admin_users_delete" {
+  rest_api_id   = aws_api_gateway_rest_api.main.id
+  resource_id   = aws_api_gateway_resource.admin_users_username.id
+  http_method   = "DELETE"
+  authorization = "COGNITO_USER_POOLS"
+  authorizer_id = aws_api_gateway_authorizer.cognito.id
+}
+
+resource "aws_api_gateway_integration" "admin_users_delete" {
+  rest_api_id             = aws_api_gateway_rest_api.main.id
+  resource_id             = aws_api_gateway_resource.admin_users_username.id
+  http_method             = aws_api_gateway_method.admin_users_delete.http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = var.cognito_users_lambda_invoke_arn
+}
+
+module "cors_admin_users_delete" {
+  source      = "./cors"
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  resource_id = aws_api_gateway_resource.admin_users_username.id
+}
+
 resource "aws_api_gateway_resource" "admin_users_platform_admin" {
   rest_api_id = aws_api_gateway_rest_api.main.id
   parent_id   = aws_api_gateway_resource.admin_users_username.id
   path_part   = "platform-admin"
+}
+
+resource "aws_api_gateway_resource" "admin_users_spaces" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.admin_users_username.id
+  path_part   = "spaces"
+}
+
+resource "aws_api_gateway_method" "admin_users_spaces_get" {
+  rest_api_id   = aws_api_gateway_rest_api.main.id
+  resource_id   = aws_api_gateway_resource.admin_users_spaces.id
+  http_method   = "GET"
+  authorization = "COGNITO_USER_POOLS"
+  authorizer_id = aws_api_gateway_authorizer.cognito.id
+}
+
+resource "aws_api_gateway_integration" "admin_users_spaces_get" {
+  rest_api_id             = aws_api_gateway_rest_api.main.id
+  resource_id             = aws_api_gateway_resource.admin_users_spaces.id
+  http_method             = aws_api_gateway_method.admin_users_spaces_get.http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = var.cognito_users_lambda_invoke_arn
+}
+
+module "cors_admin_users_spaces" {
+  source      = "./cors"
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  resource_id = aws_api_gateway_resource.admin_users_spaces.id
 }
 
 # -----------------------------------------------------------------------------
@@ -136,6 +188,125 @@ resource "aws_api_gateway_resource" "member" {
   rest_api_id = aws_api_gateway_rest_api.main.id
   parent_id   = aws_api_gateway_resource.members.id
   path_part   = "{userId}"
+}
+
+resource "aws_api_gateway_resource" "business_roles" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.project.id
+  path_part   = "business-roles"
+}
+
+resource "aws_api_gateway_resource" "member_business_roles" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.member.id
+  path_part   = "business-roles"
+}
+
+resource "aws_api_gateway_resource" "member_excluded_roles" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.member.id
+  path_part   = "excluded-roles"
+}
+
+resource "aws_api_gateway_resource" "membership_history" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.project.id
+  path_part   = "membership-history"
+}
+
+resource "aws_api_gateway_resource" "stage_responsibilities" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.project.id
+  path_part   = "stage-responsibilities"
+}
+
+locals {
+  business_role_routes = {
+    responsibilities = { resource = aws_api_gateway_resource.stage_responsibilities.id, method = "GET" }
+    catalog          = { resource = aws_api_gateway_resource.business_roles.id, method = "GET" }
+    update           = { resource = aws_api_gateway_resource.member_business_roles.id, method = "PUT" }
+    exclusions       = { resource = aws_api_gateway_resource.member_excluded_roles.id, method = "PUT" }
+    history          = { resource = aws_api_gateway_resource.membership_history.id, method = "GET" }
+  }
+}
+
+resource "aws_api_gateway_method" "business_roles" {
+  for_each      = local.business_role_routes
+  rest_api_id   = aws_api_gateway_rest_api.main.id
+  resource_id   = each.value.resource
+  http_method   = each.value.method
+  authorization = "COGNITO_USER_POOLS"
+  authorizer_id = aws_api_gateway_authorizer.cognito.id
+}
+
+resource "aws_api_gateway_integration" "business_roles" {
+  for_each                = local.business_role_routes
+  rest_api_id             = aws_api_gateway_rest_api.main.id
+  resource_id             = each.value.resource
+  http_method             = aws_api_gateway_method.business_roles[each.key].http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = var.users_lambda_invoke_arn
+}
+
+module "cors_business_roles" {
+  for_each    = local.business_role_routes
+  source      = "./cors"
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  resource_id = each.value.resource
+}
+
+# -----------------------------------------------------------------------------
+# /projects/{projectId}/access-requests: asking to join a discoverable space
+# -----------------------------------------------------------------------------
+resource "aws_api_gateway_resource" "access_requests" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.project.id
+  path_part   = "access-requests"
+}
+
+resource "aws_api_gateway_resource" "access_request" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.access_requests.id
+  path_part   = "{userId}"
+}
+
+locals {
+  access_request_routes = {
+    list     = { resource = aws_api_gateway_resource.access_requests.id, method = "GET" }
+    create   = { resource = aws_api_gateway_resource.access_requests.id, method = "POST" }
+    decide   = { resource = aws_api_gateway_resource.access_request.id, method = "PUT" }
+    withdraw = { resource = aws_api_gateway_resource.access_request.id, method = "DELETE" }
+  }
+}
+
+resource "aws_api_gateway_method" "access_requests" {
+  for_each      = local.access_request_routes
+  rest_api_id   = aws_api_gateway_rest_api.main.id
+  resource_id   = each.value.resource
+  http_method   = each.value.method
+  authorization = "COGNITO_USER_POOLS"
+  authorizer_id = aws_api_gateway_authorizer.cognito.id
+}
+
+resource "aws_api_gateway_integration" "access_requests" {
+  for_each                = local.access_request_routes
+  rest_api_id             = aws_api_gateway_rest_api.main.id
+  resource_id             = each.value.resource
+  http_method             = aws_api_gateway_method.access_requests[each.key].http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = var.users_lambda_invoke_arn
+}
+
+module "cors_access_requests" {
+  for_each = {
+    collection = aws_api_gateway_resource.access_requests.id
+    item       = aws_api_gateway_resource.access_request.id
+  }
+  source      = "./cors"
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  resource_id = each.value
 }
 
 # -----------------------------------------------------------------------------
@@ -1275,6 +1446,7 @@ module "cors_aidlc_release_profiles" {
 #   /projects/{projectId}/intents/{intentId}                       GET
 #   /projects/{projectId}/intents/{intentId}/graph                 GET
 #   /projects/{projectId}/intents/{intentId}/outputs               GET
+#   /projects/{projectId}/intents/{intentId}/artifacts             GET
 #   /projects/{projectId}/intents/{intentId}/start                 POST
 #   /projects/{projectId}/intents/{intentId}/cancel                POST
 #   /projects/{projectId}/intents/{intentId}/rewind                POST
@@ -1497,6 +1669,8 @@ resource "aws_api_gateway_resource" "intent_gate_revise" {
   path_part   = "revise"
 }
 
+# Current artifact bodies, paged (the intent detail carries none):
+#   /intents/{intentId}/artifacts                           GET
 # Post-hoc artifact (document) editing:
 #   /intents/{intentId}/artifacts/{artifactId}/impact       GET  — drift warning data
 #   /intents/{intentId}/artifacts/{artifactId}/content      PUT  — human edit
@@ -1604,6 +1778,7 @@ locals {
     feedback_post          = { resource = aws_api_gateway_resource.intent_unit_feedback.id, method = "POST" }
     answer_post            = { resource = aws_api_gateway_resource.intent_gate_answer.id, method = "POST" }
     revise_post            = { resource = aws_api_gateway_resource.intent_gate_revise.id, method = "POST" }
+    artifacts_get          = { resource = aws_api_gateway_resource.intent_artifacts.id, method = "GET" }
     # Post-hoc artifact editing (human + Quorum-supported).
     artifact_impact_get   = { resource = aws_api_gateway_resource.intent_artifact_impact.id, method = "GET" }
     artifact_content_put  = { resource = aws_api_gateway_resource.intent_artifact_content.id, method = "PUT" }
@@ -1790,6 +1965,12 @@ module "cors_intent_gate_revise" {
   resource_id = aws_api_gateway_resource.intent_gate_revise.id
 }
 
+module "cors_intent_artifacts" {
+  source      = "./cors"
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  resource_id = aws_api_gateway_resource.intent_artifacts.id
+}
+
 module "cors_intent_artifact_impact" {
   source      = "./cors"
   rest_api_id = aws_api_gateway_rest_api.main.id
@@ -1895,6 +2076,46 @@ resource "aws_api_gateway_resource" "intent_discussion_assist" {
   path_part   = "assist"
 }
 
+resource "aws_api_gateway_resource" "discussion_attachments" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.intent_discussion.id
+  path_part   = "attachments"
+}
+
+resource "aws_api_gateway_resource" "discussion_attachment" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.discussion_attachments.id
+  path_part   = "{attachmentId}"
+}
+
+resource "aws_api_gateway_resource" "discussion_attachment_commit" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.discussion_attachment.id
+  path_part   = "commit"
+}
+
+resource "aws_api_gateway_resource" "discussion_attachment_download" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.discussion_attachment.id
+  path_part   = "download"
+}
+
+resource "aws_api_gateway_resource" "discussion_artifact_references" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.intent_discussion.id
+  path_part   = "artifact-references"
+}
+
+locals {
+  discussion_attachment_resources = {
+    files     = aws_api_gateway_resource.discussion_attachments.id
+    file      = aws_api_gateway_resource.discussion_attachment.id
+    commit    = aws_api_gateway_resource.discussion_attachment_commit.id
+    download  = aws_api_gateway_resource.discussion_attachment_download.id
+    artifacts = aws_api_gateway_resource.discussion_artifact_references.id
+  }
+}
+
 locals {
   intent_discussion_routes = {
     list_get      = { resource = aws_api_gateway_resource.intent_discussions.id, method = "GET" }
@@ -1906,6 +2127,12 @@ locals {
     messages_post = { resource = aws_api_gateway_resource.intent_discussion_messages.id, method = "POST" }
     redact_post   = { resource = aws_api_gateway_resource.intent_discussion_message_redact.id, method = "POST" }
     assist_post   = { resource = aws_api_gateway_resource.intent_discussion_assist.id, method = "POST" }
+    files_post    = { resource = aws_api_gateway_resource.discussion_attachments.id, method = "POST" }
+    file_delete   = { resource = aws_api_gateway_resource.discussion_attachment.id, method = "DELETE" }
+    file_commit   = { resource = aws_api_gateway_resource.discussion_attachment_commit.id, method = "POST" }
+    file_download = { resource = aws_api_gateway_resource.discussion_attachment_download.id, method = "GET" }
+    artifacts_get = { resource = aws_api_gateway_resource.discussion_artifact_references.id, method = "GET" }
+    artifact_post = { resource = aws_api_gateway_resource.discussion_artifact_references.id, method = "POST" }
   }
 }
 
@@ -1968,6 +2195,13 @@ module "cors_intent_discussion_assist" {
   source      = "./cors"
   rest_api_id = aws_api_gateway_rest_api.main.id
   resource_id = aws_api_gateway_resource.intent_discussion_assist.id
+}
+
+module "cors_discussion_attachments" {
+  for_each    = local.discussion_attachment_resources
+  source      = "./cors"
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  resource_id = each.value
 }
 
 # The discussions Lambda already holds a broad ($API/*/*) invoke permission for
@@ -4121,6 +4355,68 @@ module "cors_admin_users_platform_admin" {
   resource_id = aws_api_gateway_resource.admin_users_platform_admin.id
 }
 
+# /admin/sso-mappings — SSO business-role mappings (cognito-users lambda):
+# GET lists configured connections with their source attribute and saved
+# mappings; PUT on /admin/sso-mappings/{providerId} saves one connection's
+# mapping. The Lambda enforces the platform-admin gate.
+resource "aws_api_gateway_resource" "admin_sso_mappings" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.admin.id
+  path_part   = "sso-mappings"
+}
+
+resource "aws_api_gateway_resource" "admin_sso_mappings_provider" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.admin_sso_mappings.id
+  path_part   = "{providerId}"
+}
+
+resource "aws_api_gateway_method" "admin_sso_mappings_get" {
+  rest_api_id   = aws_api_gateway_rest_api.main.id
+  resource_id   = aws_api_gateway_resource.admin_sso_mappings.id
+  http_method   = "GET"
+  authorization = "COGNITO_USER_POOLS"
+  authorizer_id = aws_api_gateway_authorizer.cognito.id
+}
+
+resource "aws_api_gateway_integration" "admin_sso_mappings_get" {
+  rest_api_id             = aws_api_gateway_rest_api.main.id
+  resource_id             = aws_api_gateway_resource.admin_sso_mappings.id
+  http_method             = aws_api_gateway_method.admin_sso_mappings_get.http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = var.cognito_users_lambda_invoke_arn
+}
+
+resource "aws_api_gateway_method" "admin_sso_mappings_provider_put" {
+  rest_api_id   = aws_api_gateway_rest_api.main.id
+  resource_id   = aws_api_gateway_resource.admin_sso_mappings_provider.id
+  http_method   = "PUT"
+  authorization = "COGNITO_USER_POOLS"
+  authorizer_id = aws_api_gateway_authorizer.cognito.id
+}
+
+resource "aws_api_gateway_integration" "admin_sso_mappings_provider_put" {
+  rest_api_id             = aws_api_gateway_rest_api.main.id
+  resource_id             = aws_api_gateway_resource.admin_sso_mappings_provider.id
+  http_method             = aws_api_gateway_method.admin_sso_mappings_provider_put.http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = var.cognito_users_lambda_invoke_arn
+}
+
+module "cors_admin_sso_mappings" {
+  source      = "./cors"
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  resource_id = aws_api_gateway_resource.admin_sso_mappings.id
+}
+
+module "cors_admin_sso_mappings_provider" {
+  source      = "./cors"
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  resource_id = aws_api_gateway_resource.admin_sso_mappings_provider.id
+}
+
 resource "aws_lambda_permission" "cognito_users" {
   statement_id  = "AllowAPIGatewayInvoke"
   action        = "lambda:InvokeFunction"
@@ -4538,5 +4834,89 @@ resource "aws_lambda_permission" "source_control_api_gateway" {
   action        = "lambda:InvokeFunction"
   function_name = var.source_control_lambda_name
   principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_api_gateway_rest_api.main.execution_arn}/*/*"
+}
+
+# The signed OAuth callback is public. Personal connection and repository
+# routes share the authenticated handler, including query-based repository IDs.
+resource "aws_api_gateway_resource" "azure_devops" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.api.id
+  path_part   = "azure-devops"
+}
+
+resource "aws_api_gateway_resource" "azure_devops_callback" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.azure_devops.id
+  path_part   = "callback"
+}
+resource "aws_api_gateway_method" "azure_devops_callback" {
+  rest_api_id   = aws_api_gateway_rest_api.main.id
+  resource_id   = aws_api_gateway_resource.azure_devops_callback.id
+  http_method   = "GET"
+  authorization = "NONE"
+
+}
+resource "aws_api_gateway_integration" "azure_devops_callback" {
+  rest_api_id             = aws_api_gateway_rest_api.main.id
+  resource_id             = aws_api_gateway_resource.azure_devops_callback.id
+  http_method             = aws_api_gateway_method.azure_devops_callback.http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = var.azure_devops_lambda_invoke_arn
+}
+
+resource "aws_api_gateway_method" "azure_devops_callback_post" {
+  rest_api_id   = aws_api_gateway_rest_api.main.id
+  resource_id   = aws_api_gateway_resource.azure_devops_callback.id
+  http_method   = "POST"
+  authorization = "NONE"
+}
+resource "aws_api_gateway_integration" "azure_devops_callback_post" {
+  rest_api_id             = aws_api_gateway_rest_api.main.id
+  resource_id             = aws_api_gateway_resource.azure_devops_callback.id
+  http_method             = aws_api_gateway_method.azure_devops_callback_post.http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = var.azure_devops_lambda_invoke_arn
+}
+
+module "cors_azure_devops_callback" {
+  source      = "./cors"
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  resource_id = aws_api_gateway_resource.azure_devops_callback.id
+}
+
+resource "aws_api_gateway_resource" "azure_devops_personal" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.azure_devops.id
+  path_part   = "{proxy+}"
+}
+resource "aws_api_gateway_method" "azure_devops_personal" {
+  rest_api_id   = aws_api_gateway_rest_api.main.id
+  resource_id   = aws_api_gateway_resource.azure_devops_personal.id
+  http_method   = "ANY"
+  authorization = "COGNITO_USER_POOLS"
+  authorizer_id = aws_api_gateway_authorizer.cognito.id
+}
+resource "aws_api_gateway_integration" "azure_devops_personal" {
+  rest_api_id             = aws_api_gateway_rest_api.main.id
+  resource_id             = aws_api_gateway_resource.azure_devops_personal.id
+  http_method             = aws_api_gateway_method.azure_devops_personal.http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = var.azure_devops_lambda_invoke_arn
+}
+module "cors_azure_devops_personal" {
+  source      = "./cors"
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  resource_id = aws_api_gateway_resource.azure_devops_personal.id
+}
+
+resource "aws_lambda_permission" "azure_devops" {
+  statement_id  = "AllowAPIGatewayInvoke"
+  action        = "lambda:InvokeFunction"
+  function_name = var.azure_devops_lambda_name
+  principal     = "apigateway.${local.dns_suffix}"
   source_arn    = "${aws_api_gateway_rest_api.main.execution_arn}/*/*"
 }
