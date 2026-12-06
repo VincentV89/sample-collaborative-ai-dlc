@@ -5,6 +5,7 @@ import { qk } from '../lib/queryKeys';
 import { personalCredentialsQuery, projectCredentialsQuery } from '../lib/settingsQueries';
 import type { StructuredQuestion, StructuredAnswer } from './questions';
 import type { AgentCli, CliModels, TierModels } from './projects';
+import type { AwsTestInfrastructure } from './aws-test-infrastructure';
 
 export interface AgentExecution {
   executionArn: string;
@@ -212,13 +213,6 @@ export interface AgentCapabilities {
     /** The same per CLI. Absent from older backends. */
     sources?: ModelListSources;
   };
-}
-
-export interface AwsTestInfrastructure {
-  projectId: string;
-  roleArn: string;
-  cleanupRoleArn: string;
-  region: string;
 }
 
 export interface AgentSettings {

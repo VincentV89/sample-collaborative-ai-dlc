@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { agentsService, type AwsTestInfrastructure } from '@/services/agents';
+import { agentsService } from '@/services/agents';
+import type { AwsTestInfrastructure } from '@/services/aws-test-infrastructure';
 
 const empty = { projectId: '', roleArn: '', cleanupRoleArn: '', region: '' };
 const fields = [
