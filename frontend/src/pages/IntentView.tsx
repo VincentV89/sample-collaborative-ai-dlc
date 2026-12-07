@@ -827,9 +827,11 @@ export default function IntentView() {
               {retryFailedUnits ? 'Retry failed units?' : 'Repair the stuck units?'}
             </AlertDialogTitle>
             <AlertDialogDescription>
-              {retryFailedUnits
-                ? 'Merged units and completed stages are kept. Failed stages are retried, and blocked units can continue as their dependencies merge.'
-                : 'Finished units are kept. The unfinished units stop, their draft pull requests and in-progress documents are discarded, and they start again from the beginning of this round.'}
+              {retryFailedUnits && intent.workflowId === 'mvp-v2' && intent.scope === 'mvp-v2'
+                ? 'Merged units are kept. Failed stages are retried, and affected unfinished units recheck their work against the latest merged dependencies.'
+                : retryFailedUnits
+                  ? 'Merged units and completed stages are kept. Failed stages are retried, and blocked units can continue as their dependencies merge.'
+                  : 'Finished units are kept. The unfinished units stop, their draft pull requests and in-progress documents are discarded, and they start again from the beginning of this round.'}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
