@@ -280,6 +280,25 @@ describe('IntentView', () => {
     },
   );
 
+  it('offers targeted failed-unit recovery instead of a rewind', async () => {
+    get.mockResolvedValue({
+      ...baseDetail({ status: 'FAILED' }),
+      canRetryFailedUnits: true,
+    });
+    repair.mockResolvedValue({});
+
+    renderAt();
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Retry failed units' }));
+    expect(
+      await screen.findByRole('alertdialog', { name: 'Retry failed units?' }),
+    ).toHaveTextContent('Merged units and completed stages are kept');
+    await userEvent.click(screen.getAllByRole('button', { name: 'Retry failed units' }).at(-1)!);
+    expect(repair).toHaveBeenCalledWith('p1', 'i1');
+    expect(rewind).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+  });
+
   it('a 404 reads "This intent no longer exists" with a way back, no Retry, no connection copy', async () => {
     get.mockRejectedValue(new ApiError(404, 'Intent not found'));
     renderAt();

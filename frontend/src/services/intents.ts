@@ -945,6 +945,7 @@ export interface IntentDetail {
   /** Composer sessions (scope/grid proposals + authoritative validation). */
   composes?: ComposeSession[];
   unitPlan?: IntentUnitPlan | null;
+  canRetryFailedUnits?: boolean;
   unitCompletion?: {
     state: 'complete' | 'partial' | 'incomplete' | 'unknown' | 'aborted';
     reason?: string | null;

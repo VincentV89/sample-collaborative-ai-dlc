@@ -71,6 +71,7 @@ import {
   unitCompletion,
   assessExecutionCompletion,
   activePlanUnits,
+  dependentClosure,
   hasUnitSkipDecision,
 } from '../shared/unit-completion.js';
 import { SessionReleaseHandoffError, stopSessions } from '../shared/runtime-session.js';
@@ -5667,12 +5668,34 @@ const handleRetryDelivery = async ({ g, body, projectId, intentId, sub, response
   }
 };
 
+const failedUnitRetrySection = ({ meta, unitPlan, units }) => {
+  if (meta?.status !== 'FAILED' || !unitPlan?.units?.length) return null;
+  const reason = meta.failureReason ?? '';
+  // Old autonomous runs stored the section number in the failure message.
+  const legacy = /^autonomous_section_failed: Section (\d+) has unresolved units:/.exec(reason);
+  if (
+    !legacy &&
+    meta.failure?.code !== 'section_incomplete' &&
+    !reason.startsWith('section_incomplete:')
+  )
+    return null;
+  const indexes = new Set(
+    activePlanUnits(unitPlan, units)
+      .filter((unit) => unit.state === 'FAILED' && !hasUnitSkipDecision(unit, unitPlan))
+      .map((unit) => unit.sectionIndex)
+      .filter((index) => index != null && Number.isInteger(Number(index)))
+      .map(Number),
+  );
+  if (legacy) {
+    const section = Number(legacy[1]);
+    return indexes.has(section) ? section : null;
+  }
+  return indexes.size === 1 ? [...indexes][0] : null;
+};
+
 // POST /projects/{projectId}/intents/{intentId}/repair
-// Recover a parallel section whose stage callbacks became orphaned. This is
-// intentionally narrower than rewind: merged units remain merged, pending
-// dependents remain pending, and every active lane in the affected section
-// is replayed from the section start so a sibling that consumed the wrong
-// gate answer cannot be integrated.
+// Recover orphaned lane callbacks or retry failed units. Reuse the section
+// scheduler, keeping merged units and successful stage attempts.
 const handleRepairIntent = async ({ event, projectId, intentId, g, response, role }) => {
   const meta = await store.getExecution(intentId, { consistentRead: true });
   if (!meta || meta.projectId !== projectId) {
@@ -5858,9 +5881,11 @@ const handleRepairIntent = async ({ event, projectId, intentId, g, response, rol
           pr.number != null,
       ),
   );
-  if (!recorded && orphaned.length === 0 && prUnits.length === 0) {
+  const retrySectionIndex = failedUnitRetrySection(records);
+  if (!recorded && retrySectionIndex === null && orphaned.length === 0 && prUnits.length === 0) {
     return response(409, {
-      error: 'No orphaned parallel lane waits or recoverable PR reviews were detected',
+      error:
+        'No failed parallel section, orphaned lane waits, or recoverable PR reviews were detected',
       code: 'repair_not_needed',
     });
   }
@@ -5878,12 +5903,15 @@ const handleRepairIntent = async ({ event, projectId, intentId, g, response, rol
       [
         ...orphaned.map((stage) => stage.sectionIndex),
         ...prUnits.map((unit) => unit.sectionIndex),
-      ].filter((index) => index !== null && index !== undefined && Number.isInteger(Number(index))),
+        retrySectionIndex,
+      ]
+        .filter((index) => index !== null && index !== undefined && Number.isInteger(Number(index)))
+        .map(Number),
     ),
   ];
   if (!recorded && sectionIndexes.length !== 1) {
     return response(409, {
-      error: 'Repair currently requires all orphaned lanes to belong to one section',
+      error: 'Recovery requires all affected units to belong to one section',
       sections: sectionIndexes,
     });
   }
@@ -5899,11 +5927,34 @@ const handleRepairIntent = async ({ event, projectId, intentId, g, response, rol
     'FAILED',
     'BLOCKED',
   ]);
+  const recheckSlugs = new Set(recorded?.recheckSlugs ?? []);
+  if (
+    !recorded &&
+    retrySectionIndex !== null &&
+    meta.workflowId === 'mvp-v2' &&
+    meta.scope === 'mvp-v2'
+  ) {
+    const failedInSection = activeUnits.filter(
+      (unit) =>
+        Number(unit.sectionIndex) === sectionIndex &&
+        unit.state === 'FAILED' &&
+        !hasUnitSkipDecision(unit, records.unitPlan),
+    );
+    for (const { slug } of failedInSection) {
+      for (const dependent of dependentClosure(records.unitPlan, [slug]).slice(1)) {
+        recheckSlugs.add(dependent);
+      }
+    }
+  }
   const repairUnits = activeUnits.filter(
     (unit) =>
       Number(unit.sectionIndex) === sectionIndex &&
       !hasUnitSkipDecision(unit, records.unitPlan) &&
-      repairableStates.has(unit.state),
+      (retrySectionIndex !== null
+        ? unit.state === 'FAILED' ||
+          unit.state === 'BLOCKED' ||
+          (recheckSlugs.has(unit.slug) && unit.state !== 'MERGED')
+        : repairableStates.has(unit.state)),
   );
   const repairSlugs = recorded
     ? [...recorded.laneSlugs]
@@ -5939,7 +5990,11 @@ const handleRepairIntent = async ({ event, projectId, intentId, g, response, rol
   const completedStageStates = new Set(['SUCCEEDED', 'SKIPPED']);
   const resetInstances = sectionInstances.filter((instance) => {
     const row = stagesByInstance.get(instance.stageInstanceId);
-    return row && !completedStageStates.has(row.state);
+    return (
+      row &&
+      (!completedStageStates.has(row.state) ||
+        (recheckSlugs.has(instance.slug) && row.state === 'SUCCEEDED'))
+    );
   });
   const responder = getResponder(event);
   const repairId = recorded?.repairId ?? `repair-${randomUUID()}`;
@@ -6039,6 +6094,7 @@ const handleRepairIntent = async ({ event, projectId, intentId, g, response, rol
     sectionIndex,
     fromStageId: sectionStages[0].stageId,
     laneSlugs: repairSlugs,
+    recheckSlugs: repairSlugs.filter((slug) => recheckSlugs.has(slug)),
   };
   const repairRetiredRunId = repairRelaunchRecord.retiredRunId;
   if (!recorded) {
@@ -6047,6 +6103,7 @@ const handleRepairIntent = async ({ event, projectId, intentId, g, response, rol
       projectId,
       status: 'FAILED',
       fromStatus: meta.status,
+      ifOrchestratorRunId: meta.orchestratorRunId,
       startedAt: meta.startedAt,
       pendingHumanTaskId: null,
       resumeRequired: null,
@@ -6210,6 +6267,7 @@ const handleRepairIntent = async ({ event, projectId, intentId, g, response, rol
       changed.every((pr) => pr.state === 'MERGED') &&
       prs.every((pr) => pr.state === 'MERGED' || pr.state === 'UNCHANGED');
     const resumeReview =
+      !recheckSlugs.has(slug) &&
       constructionComplete &&
       changed.some((pr) => pr.state === 'DRAFT' || pr.state === 'READY') &&
       !changed.some((pr) => pr.state === 'CLOSED' || pr.state === 'FAILED');
@@ -6223,6 +6281,7 @@ const handleRepairIntent = async ({ event, projectId, intentId, g, response, rol
         blockedOn: null,
         integrationOwner: false,
         recoveryPreserveCompleted: true,
+        ...(recheckSlugs.has(slug) ? { recoveryDependencyRecheck: true } : {}),
         blockedReason: fullyMerged
           ? null
           : resumeReview
@@ -6237,9 +6296,22 @@ const handleRepairIntent = async ({ event, projectId, intentId, g, response, rol
       executionId: intentId,
       type: 'v2.execution.lanes_repaired',
       actor: responder.displayName || responder.sub,
-      summary: `${responder.displayName || 'Someone'} recovered section ${sectionIndex}; reconciled ${repairPrs.length} pull request(s), preserved completed stages, and relaunched unfinished lanes [${repairSlugs.join(', ')}] (${archivedArtifacts.length} artifact version(s) archived)`,
+      summary: `${responder.displayName || 'Someone'} recovered section ${sectionIndex}; reconciled ${repairPrs.length} pull request(s), relaunched unfinished lanes [${repairSlugs.join(', ')}] (${archivedArtifacts.length} artifact version(s) archived)`,
     })
     .catch(() => {});
+
+  const recheckedLanes = repairRelaunchRecord.recheckSlugs;
+  if (recheckedLanes.length > 0) {
+    await store
+      .appendEvent({
+        executionId: intentId,
+        sectionIndex,
+        type: 'v2.units.dependency_recheck',
+        actor: 'intents-api',
+        summary: `Recheck queued after dependency recovery for units [${recheckedLanes.join(', ')}]`,
+      })
+      .catch(() => {});
+  }
 
   // Every cleanup step landed (stage resets, PR reconciliation, unit rows
   // with recoveryPreserveCompleted): from here a retry only relaunches.
@@ -6581,7 +6653,12 @@ const handleRewindIntent = async ({ event, body, projectId, intentId, g, respons
           sectionIndex,
           slug,
           state: 'PENDING',
-          fields: { failureReason: null, blockedOn: null, completionSkip: null },
+          fields: {
+            failureReason: null,
+            blockedOn: null,
+            completionSkip: null,
+            recoveryDependencyRecheck: false,
+          },
         })
         .catch((err) => logger.error('Unit lane reset failed', err, { sectionIndex, slug })),
     );
@@ -7377,6 +7454,13 @@ const handleGetIntent = async ({ event, projectId, intentId, g, response }) => {
     // + the live UNIT lane rows, so the UI can render the lane board and
     // attribute per-unit stage instances. Both null/empty pre-promotion.
     unitCompletion: completion,
+    canRetryFailedUnits:
+      failedUnitRetrySection(records) !== null ||
+      Boolean(
+        records.meta.status === 'FAILED' &&
+        records.meta.repairRelaunch?.retiredRunId &&
+        records.meta.repairRelaunch.retiredRunId === records.meta.orchestratorRunId,
+      ),
     unitPlan: mapUnitPlan(records.unitPlan),
     delivery: deliveryView(records.meta, recordedPullRequests(records, pullRequests)),
     units: (records.units ?? []).map(mapUnit),

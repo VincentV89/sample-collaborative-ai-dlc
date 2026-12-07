@@ -2495,6 +2495,21 @@ const runStageAttempt = async (
         .catch(() => {});
     }
   }
+  let recoveryDependencyRecheck = false;
+  if (unitSlug && workflowId === 'mvp-v2' && scope === 'mvp-v2') {
+    try {
+      const lane = await store.getUnit(executionId, sectionIndex, unitSlug, {
+        consistentRead: true,
+      });
+      recoveryDependencyRecheck = lane?.recoveryDependencyRecheck === true;
+    } catch {
+      return fail(
+        stageInstanceId,
+        'unit_state_unavailable',
+        'Could not read dependency recheck state.',
+      );
+    }
+  }
   // Human-readable stage label for event summaries — carries the lane so the
   // activity feed stays attributable when N instances of a stage exist.
   const stageLabel = unitSlug ? `${stageId} [unit ${unitSlug}]` : stageId;
@@ -2667,7 +2682,20 @@ const runStageAttempt = async (
   // units merged since it was cut and changes merged into the intent branch
   // directly. A resumed conversation keeps the tree it saw when it parked.
   if (
-    normalizePlatformLaneSyncPolicy(laneSyncPolicy) === 'before-stage' &&
+    recoveryDependencyRecheck &&
+    !resumeFrom &&
+    repos.length > 0 &&
+    (!branch || !baseBranch || branch === baseBranch)
+  ) {
+    return fail(
+      stageInstanceId,
+      'dependency_recheck_sync_failed',
+      'The unit branch or intent branch could not be identified.',
+    );
+  }
+  if (
+    (recoveryDependencyRecheck ||
+      normalizePlatformLaneSyncPolicy(laneSyncPolicy) === 'before-stage') &&
     unitSlug &&
     !resumeFrom &&
     repos.length > 0 &&
@@ -2710,6 +2738,17 @@ const runStageAttempt = async (
         payload: { state: event.type === 'v2.lane.synced' ? 'SYNCED' : 'SYNC_SKIPPED' },
       }).catch((error) =>
         logger.warn('lane sync event failed', { executionId, unitSlug, error: error?.message }),
+      );
+    }
+    if (
+      recoveryDependencyRecheck &&
+      (sync.results.length !== repos.length ||
+        sync.results.some(({ outcome }) => outcome !== 'merged' && outcome !== 'up_to_date'))
+    ) {
+      return fail(
+        stageInstanceId,
+        'dependency_recheck_sync_failed',
+        'Could not sync every repository with the intent branch. Existing unit work is preserved.',
       );
     }
   }
@@ -3721,6 +3760,14 @@ const runStageAttempt = async (
   const steeringMessage = [
     renderSteering(consumedSteering),
     renderRetry(retry, { undone: discardedCommitShas.size }),
+    ...(recoveryDependencyRecheck
+      ? [
+          '## Dependency compatibility recheck',
+          'Review this unit against the latest merged contracts for its declared dependencies.',
+          'Check the interfaces this unit consumes against the approved requirements. Update affected artifacts, code and tests within this stage’s scope.',
+          'Record which interfaces were checked, what changed or stayed compatible, and the verification results in the stage artifacts.',
+        ]
+      : []),
   ]
     .filter(Boolean)
     .join('\n\n');

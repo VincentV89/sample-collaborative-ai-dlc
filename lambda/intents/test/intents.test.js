@@ -10536,6 +10536,106 @@ describe('WP4 — rewind expands per-unit stage instances', () => {
     expect(orchestratorInvokes()).toHaveLength(0);
   });
 
+  it.each([false, true])('retries failed autonomous units with MVP v2 recheck %s', async (mvp) => {
+    const sub = `u-${randomUUID()}`;
+    const projectId = await seedV2Project(sub);
+    seedSectionPlan();
+    const intent = JSON.parse((await createIntent(sub, projectId)).body);
+    await seedIntentAnchor(intent.id);
+    if (mvp) {
+      const workflowPk = 'WF#default#mvp-v2';
+      for (const row of [...procStore.values()].filter(({ pk }) => pk === 'WF#default#aidlc-v2')) {
+        const sk = row.sk.replace('SCOPEREF#feature', 'SCOPEREF#mvp-v2');
+        procStore.set(keyOf(workflowPk, sk), {
+          ...row,
+          pk: workflowPk,
+          sk,
+          ...(row.scopeId ? { scopeId: 'mvp-v2' } : {}),
+          ...(row.scopeMembership ? { scopeMembership: { 'mvp-v2': 'EXECUTE' } } : {}),
+        });
+      }
+    }
+    setStatus(intent.id, {
+      ...(mvp ? { workflowId: 'mvp-v2', scope: 'mvp-v2' } : {}),
+      status: 'FAILED',
+      failureReason: 'autonomous_section_failed: Section 1 has unresolved units: feature (FAILED).',
+      orchestratorRunId: 'failed-run',
+    });
+    const pk = `EXEC#${intent.id}`;
+    const rowKey = (key) => keyOf(pk, key);
+    const instanceId = (stage, slug, section) =>
+      mvp ? planStageInstanceId('mvp-v2@4', stage, slug, section) : siOf(stage, slug, section);
+    const seed = (stage, slug = null, state = 'SUCCEEDED', section = null) => {
+      seedStageRow(intent.id, stage, slug, state, section);
+      if (!mvp) return;
+      const existing = rowKey(`STAGE#${siOf(stage, slug, section)}`);
+      const stageInstanceId = instanceId(stage, slug, section);
+      const sk = `STAGE#${stageInstanceId}`;
+      procStore.set(rowKey(sk), { ...procStore.get(existing), sk, stageInstanceId });
+      procStore.delete(existing);
+    };
+    seed('units-gen');
+    seed('cg', 'foundation', 'SUCCEEDED', 1);
+    seed('cg', 'feature', 'FAILED', 1);
+    seed('cg', 'dependent', 'SUCCEEDED', 1);
+    seed('cg', 'unrelated', 'SUCCEEDED', 1);
+    const units = [
+      { slug: 'foundation', dependsOn: [], state: 'MERGED' },
+      { slug: 'feature', dependsOn: ['foundation'], state: 'FAILED' },
+      { slug: 'dependent', dependsOn: ['feature'], state: 'BLOCKED' },
+      { slug: 'indirect', dependsOn: ['dependent'], state: 'PENDING' },
+      { slug: 'unrelated', dependsOn: ['foundation'], state: 'PENDING' },
+    ];
+    procStore.set(rowKey('UNITPLAN'), {
+      pk,
+      sk: 'UNITPLAN',
+      executionId: intent.id,
+      units,
+      batches: [['foundation'], ['feature', 'unrelated'], ['dependent'], ['indirect']],
+    });
+    for (const { slug, state } of units) {
+      const sk = `UNIT#S1#${slug}`;
+      procStore.set(rowKey(sk), { pk, sk, sectionIndex: 1, slug, state, type: 'Unit' });
+    }
+
+    const res = await repair(sub, projectId, intent.id);
+
+    expect(res.statusCode).toBe(202);
+    expect(JSON.parse(res.body).repair).toMatchObject({
+      sectionIndex: 1,
+      fromStageId: 'cg',
+      laneSlugs: mvp ? ['dependent', 'feature', 'indirect'] : ['dependent', 'feature'],
+    });
+    expect(procStore.get(rowKey('UNIT#S1#foundation'))).toMatchObject({ state: 'MERGED' });
+    expect(procStore.get(rowKey(`STAGE#${instanceId('cg', 'foundation', 1)}`))).toMatchObject({
+      state: 'SUCCEEDED',
+      attempt: 0,
+    });
+    expect(procStore.get(rowKey(`STAGE#${instanceId('cg', 'feature', 1)}`))).toMatchObject({
+      state: 'PENDING',
+      attempt: 1,
+    });
+    expect(procStore.get(rowKey('UNIT#S1#dependent'))).toMatchObject({
+      state: 'PENDING',
+      recoveryPreserveCompleted: true,
+    });
+    expect(archiveArtifactsSpy.mock.calls.at(-1)[0].stageInstanceIds).toEqual([
+      ...(mvp ? [instanceId('cg', 'dependent', 1)] : []),
+      instanceId('cg', 'feature', 1),
+    ]);
+    expect(procStore.get(rowKey(`STAGE#${instanceId('cg', 'dependent', 1)}`))).toMatchObject({
+      state: mvp ? 'PENDING' : 'SUCCEEDED',
+    });
+    expect(procStore.get(rowKey('UNIT#S1#indirect')).recoveryDependencyRecheck).toBe(
+      mvp ? true : undefined,
+    );
+    expect(procStore.get(rowKey(`STAGE#${instanceId('cg', 'unrelated', 1)}`))).toMatchObject({
+      state: 'SUCCEEDED',
+      attempt: 0,
+    });
+    expect((await repair(sub, projectId, intent.id)).statusCode).toBe(409);
+  });
+
   it('repairs orphaned parallel waits while preserving merged units', async () => {
     const sub = `u-${randomUUID()}`;
     const projectId = await seedV2Project(sub);

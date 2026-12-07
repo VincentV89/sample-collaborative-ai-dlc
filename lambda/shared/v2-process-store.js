@@ -3450,24 +3450,41 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     return Item ?? null;
   };
 
-  const getUnit = async (executionId, sectionIndexOrSlug, maybeSlug) => {
+  const getUnit = async (
+    executionId,
+    sectionIndexOrSlug,
+    maybeSlug,
+    { consistentRead = false } = {},
+  ) => {
     // Legacy two-argument form reads the old slug-only key directly.
     if (maybeSlug === undefined) {
       const { Item } = await ddb.send(
-        new GetCommand({ TableName: table(), Key: unitKey(executionId, sectionIndexOrSlug) }),
+        new GetCommand({
+          TableName: table(),
+          ...(consistentRead ? { ConsistentRead: true } : {}),
+          Key: unitKey(executionId, sectionIndexOrSlug),
+        }),
       );
       return Item ?? null;
     }
     const sectionIndex = sectionIndexOrSlug;
     const slug = maybeSlug;
     const { Item } = await ddb.send(
-      new GetCommand({ TableName: table(), Key: unitKey(executionId, sectionIndex, slug) }),
+      new GetCommand({
+        TableName: table(),
+        ...(consistentRead ? { ConsistentRead: true } : {}),
+        Key: unitKey(executionId, sectionIndex, slug),
+      }),
     );
     if (Item) return Item;
     // Backward read: executions created before section-aware keys have a
     // single UNIT#<slug> row. Never rewrite it during a read.
     const { Item: legacy } = await ddb.send(
-      new GetCommand({ TableName: table(), Key: unitKey(executionId, slug) }),
+      new GetCommand({
+        TableName: table(),
+        ...(consistentRead ? { ConsistentRead: true } : {}),
+        Key: unitKey(executionId, slug),
+      }),
     );
     return legacy ?? null;
   };

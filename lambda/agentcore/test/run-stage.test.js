@@ -7419,6 +7419,61 @@ describe('runStage — unit lanes (docs/v2-parallel.md WP4)', () => {
     const eventsOf = (deps) =>
       deps.store.calls.filter((c) => c[0] === 'appendEvent').map((c) => c[1]);
 
+    it.each(['up_to_date', 'conflict'])(
+      'rechecks MVP v2 dependencies on a current branch (%s)',
+      async (outcome) => {
+        const store = spyStore({ unitPlan: UNIT_PLAN });
+        store.getUnit = vi.fn(async () => ({ recoveryDependencyRecheck: true }));
+        const sync = vi.fn(async () => ({
+          synced: false,
+          results: [{ repo: 'acme/api', outcome, conflicts: ['src/contracts.ts'] }],
+        }));
+        let prompt;
+        const spawnFn = vi.fn(() => ({
+          ...okSpawn(),
+          stdin: {
+            end: (value) => {
+              prompt = value;
+            },
+          },
+        }));
+        const deps = syncDeps(sync, {
+          store,
+          spawnFn,
+          loadLibrary: async () => ({
+            workflow: {
+              ...unitWorkflow(),
+              id: 'mvp-v2',
+              scopeRefs: [{ scopeId: 'mvp-v2' }],
+              placements: unitWorkflow().placements.map((stage) => ({
+                ...stage,
+                scopeMembership: { 'mvp-v2': 'EXECUTE' },
+              })),
+            },
+            library: unitLibrary(),
+          }),
+        });
+        const result = await runStage(
+          {
+            ...laneArgs,
+            workflowId: 'mvp-v2',
+            scope: 'mvp-v2',
+            laneSyncPolicy: 'none',
+          },
+          deps,
+        );
+        expect(sync).toHaveBeenCalledOnce();
+        if (outcome === 'conflict') {
+          expect(result).toMatchObject({ ok: false, reason: 'dependency_recheck_sync_failed' });
+          expect(spawnFn).not.toHaveBeenCalled();
+        } else {
+          expect(result).toMatchObject({ ok: true });
+          expect(prompt).toContain('Dependency compatibility recheck');
+          expect(prompt).toContain('Record which interfaces were checked');
+        }
+      },
+    );
+
     it('merges the intent branch into the lane before a fresh stage', async () => {
       const calls = [];
       let spawnedAfterSync = false;

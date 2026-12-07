@@ -131,7 +131,8 @@ You are never locked out of a running intent:
 - **Answer + course-correct** — attach steering guidance to any gate answer.
 - **Revise a past answer** — correct an earlier decision; the revision is delivered at the next safe injection point.
 - **Rewind** — restart from any executed stage, optionally with guidance ("restart functional design, but use DynamoDB instead"). Downstream stages are reset, their artifacts are superseded (kept for lineage, dimmed in the UI), and the run relaunches from the target stage.
-- **Retry** — a rewind without guidance; one click on a failed stage.
+- **Retry** — a rewind without guidance for a failed serial stage.
+- **Retry failed units** — recover a failed parallel section while retaining merged units and successful stages. Blocked units can proceed as their dependencies merge. During MVP v2 recovery, unfinished dependents recheck their stages against the latest integrated contracts. An unverified branch sync stops the affected stage.
 - **Cancel** — stop a waiting run; pushed work is preserved on the intent branch.
 
 Steering is immutable and fully audited: corrections are appended, never edited, and every one appears in the timeline and the graph.
