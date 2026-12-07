@@ -8,6 +8,7 @@ import { Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { childEnvironment } from '../cli/environment.js';
+import { startHostCredentialRelay } from './bedrock-credentials.js';
 
 const commandEntry = fileURLToPath(new URL('./command.js', import.meta.url));
 const quote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -75,6 +76,7 @@ export const runSandboxWorker = async (
   let unsubscribe;
   let child;
   let launchDirectory;
+  let credentialRelay;
   const cancel = () => child?.kill('SIGKILL');
   try {
     signal?.throwIfAborted();
@@ -90,8 +92,16 @@ export const runSandboxWorker = async (
     launchDirectory = await mkdtemp(join(tmpdir(), 'srt-launch-'));
     const launchPath = join(launchDirectory, 'command.json');
     await writeFile(launchPath, JSON.stringify({ command, args, env, outerEnv }), { mode: 0o600 });
+    if (env?.AWS_CONTAINER_CREDENTIALS_FULL_URI) {
+      credentialRelay = await startHostCredentialRelay(
+        env.AWS_CONTAINER_CREDENTIALS_FULL_URI,
+        launchDirectory,
+        settings.network,
+      );
+    }
     const effectiveSettings = {
       ...settings,
+      ...(credentialRelay ? { network: credentialRelay.network } : {}),
       filesystem: {
         ...settings.filesystem,
         denyWrite: [...(settings.filesystem?.denyWrite ?? []), launchDirectory],
@@ -163,6 +173,7 @@ export const runSandboxWorker = async (
       ['unsubscribe', () => unsubscribe?.()],
       ['command', () => manager.cleanupAfterCommand()],
       ['manager', () => manager.reset()],
+      ['credential_relay', () => credentialRelay?.close()],
       [
         'launch_files',
         () => launchDirectory && rm(launchDirectory, { recursive: true, force: true }),

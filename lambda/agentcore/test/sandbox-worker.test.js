@@ -1,6 +1,9 @@
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { createServer, request as httpRequest } from 'node:http';
+import { once } from 'node:events';
+import { fromHttp } from '@aws-sdk/credential-providers';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +11,7 @@ import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { runSandboxWorker, violationEvent } from '../sandbox/worker.js';
 import { harnessEnvironment } from '../sandbox/command.js';
+import { startSandboxCredentialRelay } from '../sandbox/bedrock-credentials.js';
 import { DEFAULT_SANDBOX_CONFIG } from '../sandbox/launcher.js';
 
 const settings = {
@@ -66,6 +70,87 @@ const fixtureChild = () => {
 };
 
 describe('SRT worker', () => {
+  it('relays renewable IAM credentials through the sandbox proxy without exposing other paths', async () => {
+    let key = 'FIRST';
+    const endpoint = createServer((req, res) => {
+      if (req.url !== '/credentials' || req.headers.authorization !== 'fixture-token') {
+        res.writeHead(403).end();
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          AccessKeyId: key,
+          SecretAccessKey: 'inert-secret',
+          Token: 'inert-session',
+          Expiration: new Date(Date.now() + 3600_000).toISOString(),
+        }),
+      );
+    }).listen(0, '127.0.0.1');
+    await once(endpoint, 'listening');
+    const manager = fixtureManager();
+    const child = fixtureChild();
+    manager.initialize.mockImplementation(async ({ network }) => {
+      const { domains, socketPath } = network.mitmProxy;
+      expect(network.allowedDomains).toEqual(domains);
+      expect(network.strictAllowlist).toBe(true);
+      const proxy = createServer((req, res) => {
+        expect(new URL(req.url).hostname).toBe(domains[0]);
+        expect(req.headers['proxy-authorization']).toBe('Basic dXNlcjp0b2tlbg==');
+        httpRequest(
+          { socketPath, path: req.url, headers: { authorization: req.headers.authorization } },
+          (upstream) => {
+            res.writeHead(upstream.statusCode);
+            upstream.pipe(res);
+          },
+        ).end();
+      }).listen(0, '127.0.0.1');
+      await once(proxy, 'listening');
+      let relay;
+      try {
+        const proxyUrl = new URL(`http://127.0.0.1:${proxy.address().port}`);
+        proxyUrl.username = 'user';
+        proxyUrl.password = 'token';
+        const env = { HTTP_PROXY: proxyUrl.href };
+        relay = await startSandboxCredentialRelay(env);
+        const uri = env.AWS_CONTAINER_CREDENTIALS_FULL_URI;
+        expect((await fetch(uri)).status).toBe(403);
+        expect((await fetch(new URL('/anything-else', uri))).status).toBe(404);
+        const provider = fromHttp({
+          awsContainerCredentialsFullUri: uri,
+          awsContainerAuthorizationToken: 'fixture-token',
+        });
+        expect((await provider()).accessKeyId).toBe('FIRST');
+        key = 'RENEWED';
+        expect((await provider()).accessKeyId).toBe('RENEWED');
+      } finally {
+        relay?.close();
+        proxy.close();
+      }
+    });
+    try {
+      expect(
+        await runSandboxWorker(
+          {
+            ...request,
+            env: {
+              AWS_CONTAINER_CREDENTIALS_FULL_URI: `http://127.0.0.1:${endpoint.address().port}/credentials`,
+              AWS_CONTAINER_AUTHORIZATION_TOKEN: 'fixture-token',
+            },
+          },
+          {
+            manager,
+            spawnFn: () => {
+              setImmediate(() => child.emit('exit', 0, null));
+              return child;
+            },
+          },
+        ),
+      ).toEqual({ code: 0, signal: null });
+    } finally {
+      endpoint.close();
+    }
+  });
+
   it.each([false, true])(
     'prepares Claude state before filesystem enforcement (disabled: %s)',
     async (disabled) => {
