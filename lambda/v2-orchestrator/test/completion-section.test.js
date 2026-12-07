@@ -16,7 +16,7 @@ afterAll(async () => {
   await deleteV2Table(db.client, tableName);
   db.client.destroy();
 });
-const setup = async (fault) => {
+const setup = async (fault, constructionPreflight = false) => {
   const executionId = randomUUID();
   const runId = 'run';
   const units = [
@@ -61,6 +61,12 @@ const setup = async (fault) => {
     });
   const events = [];
   const executeStage = vi.fn(async () => ({ state: 'SUCCEEDED' }));
+  if (fault === 'retry-once') {
+    executeStage.mockResolvedValueOnce({ state: 'FAILED', code: 'stage_callback_failed' });
+  }
+  if (fault === 'persistent') {
+    executeStage.mockResolvedValue({ state: 'FAILED', code: 'stage_callback_failed' });
+  }
   const invokeRuntime = vi.fn(async (payload) =>
     payload.command === 'merge-lane'
       ? {
@@ -80,7 +86,7 @@ const setup = async (fault) => {
     step: async (_name, fn) => fn(),
     runInChildContext: async (_name, fn) => fn(ctx),
     promise: { allSettled: async (_name, promises) => Promise.allSettled(promises) },
-    createCallback: async (name) => {
+    createCallback: vi.fn(async (name) => {
       const humanTaskId = name.replace(/^await-/, '');
       await store.answerHumanTask({
         executionId,
@@ -91,7 +97,7 @@ const setup = async (fault) => {
         ifOrchestratorRunId: runId,
       });
       return [Promise.resolve({ answer: 'abort' }), `cb-${name}`];
-    },
+    }),
   };
   const guarded = {
     ...store,
@@ -115,6 +121,7 @@ const setup = async (fault) => {
     store: guarded,
     runId,
     completionPolicyVersion: 1,
+    constructionPreflight,
     ids: { executionId, intentId: executionId, projectId: 'project' },
     intentBranch: 'intent',
     cloneBase: { repos: ['one', 'two'] },
@@ -122,7 +129,7 @@ const setup = async (fault) => {
     maxParallelUnits: 2,
     invokeRuntime,
     executeStage,
-    stopSession: async () => {},
+    stopSession: async () => ({ stopped: true }),
     broadcast: async () => {},
     emitEvent: async (_ctx, _name, type, summary) => events.push({ type, summary }),
     fail: async (reason, detail) => ({ ok: false, reason, detail }),
@@ -130,6 +137,7 @@ const setup = async (fault) => {
   };
   return {
     executionId,
+    createCallback: ctx.createCallback,
     events,
     executeStage,
     invokeRuntime,
@@ -203,4 +211,26 @@ it('hydrates pre-deploy multi-repo MERGED rows from the real store without rebui
       (row) => row.state === 'MERGED' && !Object.hasOwn(row, 'integrationResults'),
     ),
   ).toBe(true);
+});
+
+it('retries a failed MVP v2 lane automatically and unblocks its dependent', async () => {
+  const world = await setup('retry-once', true);
+  expect(await world.run()).toBeNull();
+  expect(world.createCallback).not.toHaveBeenCalled();
+  expect(world.executeStage.mock.calls.map(([, , options]) => options.unitSlug)).toEqual([
+    'foundation',
+    'foundation',
+    'dependent',
+  ]);
+  expect(world.events.filter((event) => event.type === 'v2.units.auto_retry')).toHaveLength(1);
+});
+
+it('preserves work and fails the section when the automatic retry is exhausted', async () => {
+  const world = await setup('persistent', true);
+  expect(await world.run()).toMatchObject({ ok: false, reason: 'section_incomplete' });
+  expect(world.createCallback).not.toHaveBeenCalled();
+  expect(world.executeStage.mock.calls.map(([, , options]) => options.unitSlug)).toEqual([
+    'foundation',
+    'foundation',
+  ]);
 });

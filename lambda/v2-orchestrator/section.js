@@ -588,6 +588,7 @@ export const runParallelSection = async (segment, toolkit) => {
     // ending the lane for the section's halt-and-ask. Rides the load-meta
     // checkpoint; histories recorded before it halt, as they did.
     laneFailurePolicy = 'halt',
+    constructionPreflight = false,
     // Derive-time enrichment mode ('off'|'llm'), snapshotted on META — rides
     // the lane derive-artifacts dispatches like the once-per-workflow hook.
     deriveEnrichment = 'off',
@@ -2730,7 +2731,25 @@ export const runParallelSection = async (segment, toolkit) => {
       );
       if (failed.length === 0) return null;
       const decisionSuffix = checkedCompletion ? `${tag}${idSuffix}` : idSuffix;
-      const decision = await haltAndAsk(round, failed, decisionSuffix);
+      if (constructionPreflight && round >= 1) {
+        const unresolved = failed.map((slug) => `${slug} (${laneState.get(slug)})`).join(', ');
+        return fail(
+          'section_incomplete',
+          `Section ${segment.index} has unresolved units: ${unresolved}. Unit work is preserved.`,
+        );
+      }
+      const decision = constructionPreflight
+        ? { choice: 'retry' }
+        : await haltAndAsk(round, failed, decisionSuffix);
+      if (constructionPreflight) {
+        await emitEvent(
+          ctx,
+          `auto-retry-${sk}${tag}${idSuffix}-r${round}`,
+          'v2.units.auto_retry',
+          `Retrying unresolved units [${failed.join(', ')}]. Integrated work is preserved.`,
+          { sectionIndex: segment.index },
+        );
+      }
       if (decision.terminal) return decision.terminal;
       if (decision.choice === 'skip') {
         if (checkedCompletion) {
@@ -2810,7 +2829,7 @@ export const runParallelSection = async (segment, toolkit) => {
   // request-changes. Request-changes carries feedback, re-runs the skeleton
   // lane (revive + resumeFrom the answered gate), and re-asks; after 3 cycles
   // the accept-as-is escape hatch appears. Never a terminal reject.
-  if (!skeletonAlreadyApproved && !skeletonCeremonyOff) {
+  if (!constructionPreflight && !skeletonAlreadyApproved && !skeletonCeremonyOff) {
     for (let revision = 0; laneState.get(skeleton) === 'MERGED';) {
       const options =
         revision >= 3
@@ -2925,9 +2944,10 @@ export const runParallelSection = async (segment, toolkit) => {
     return null;
   }
 
-  let mode = CONSTRUCTION_AUTONOMY_MODES.includes(unitPlan.autonomyMode)
-    ? unitPlan.autonomyMode
-    : null;
+  let mode = constructionPreflight ? 'autonomous' : null;
+  if (!mode && CONSTRUCTION_AUTONOMY_MODES.includes(unitPlan.autonomyMode)) {
+    mode = unitPlan.autonomyMode;
+  }
   if (!mode) {
     const ladder = await awaitEngineGate(ctx, toolkit, {
       name: `ladder-${sk}`,

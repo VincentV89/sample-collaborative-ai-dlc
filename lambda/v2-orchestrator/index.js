@@ -1,3 +1,4 @@
+import { usesMvpV2Preflight } from '../shared/mvp-v2-preflight.js';
 // V2 orchestrator — the durable function that drives one intent end to end.
 //
 // Triggered (async Invoke) by lambda/intents on Start. It walks the intent's
@@ -1122,6 +1123,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
     }
 
     const stages = planResult.plan.stages;
+    const constructionPreflight = usesMvpV2Preflight(workflowId, scope, stages);
     // Instance-id namespace: exposed by the plan so per-unit instance ids here
     // match the ones run-stage computes (defensive fallback for stubbed plans).
     const namespace = planResult.plan.namespace ?? `${workflowId}@${workflowVersion}`;
@@ -1612,7 +1614,9 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
       runId: null, // stamped below once minted
       completionPolicyVersion: meta.completionPolicyVersion ?? 0,
       laneWaitPolicyVersion: meta.laneWaitPolicyVersion ?? 0,
-      laneFailurePolicy: meta.laneFailurePolicy === 'ask' ? 'ask' : 'halt',
+      laneFailurePolicy:
+        !constructionPreflight && meta.laneFailurePolicy === 'ask' ? 'ask' : 'halt',
+      constructionPreflight,
       intentBranch: meta.branch,
       cloneBase: {
         repos: meta.repos ?? [],
@@ -1821,7 +1825,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
           // The fan-out approval rides THIS stage's validation gate (one gate,
           // not two) — so it is mandatory whenever a section consumes the DAG.
           const fanoutGateNeeded = Boolean(
-            fanoutSection && unitPlanForGate && (unitPlanForGate.units ?? []).length > 0,
+            !constructionPreflight && fanoutSection && (unitPlanForGate?.units ?? []).length > 0,
           );
           if (stage.humanValidation !== 'required' && !fanoutGateNeeded) break;
 
