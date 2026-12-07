@@ -1,3 +1,9 @@
+import {
+  MVP_V2_PREFLIGHT,
+  MVP_V2_PREFLIGHT_REPORT,
+  preflightBlocker,
+  usesMvpV2Preflight,
+} from '../../shared/mvp-v2-preflight.js';
 import { currentAwsTestStage, withAwsTestStage } from '../aws-test-infrastructure-session.js';
 import { withCredentialSession } from '../credential-session.js';
 import { repoTargetDir } from '../repo-paths.js';
@@ -3154,6 +3160,7 @@ const runStageAttempt = async (
     orchestratorRunId,
     stageCallbackId,
     role: 'author',
+    ...(usesMvpV2Preflight(workflowId, scope, plan.stages) ? { canAsk: false } : {}),
     model,
     // Carries the resolved policy to the MCP server, which registers the
     // checkpoint tools it requires and withholds the ones it turns off. Null on
@@ -5882,6 +5889,26 @@ const runStageAttempt = async (
     await currentAwsTestStage()?.cleanup();
   } catch (error) {
     return fail(stageInstanceId, error.code, error.message);
+  }
+
+  if (stageId === MVP_V2_PREFLIGHT && usesMvpV2Preflight(workflowId, scope, plan.stages)) {
+    let graph;
+    try {
+      graph = await openEngineGraph({ projectId, intentId, executionId, stageInstanceId, stageId });
+      const { ofType: rows } = await graph.inspect({
+        artifactType: MVP_V2_PREFLIGHT_REPORT,
+      });
+      const blocker = preflightBlocker(rows, stageInstanceId, stageScope.stageAttempt);
+      if (blocker) return fail(stageInstanceId, 'construction_preflight_blocked', blocker);
+    } catch {
+      return fail(
+        stageInstanceId,
+        'construction_preflight_blocked',
+        'Could not read preflight evidence.',
+      );
+    } finally {
+      await closeEngineGraph(graph);
+    }
   }
 
   // 7. Terminal success.

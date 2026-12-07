@@ -1,3 +1,4 @@
+import { MVP_V2_PREFLIGHT } from '../../shared/mvp-v2-preflight.js';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtemp, rm, writeFile, readFile, readdir, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -126,7 +127,15 @@ const PLAN = {
 // The in-memory world: process-store fake + the "container" that does REAL
 // git work per dispatch. Each AgentCore session gets its own workspace dir —
 // exactly the per-session mount model.
-const makeWorld = ({ remote, unitPlan, fileFor, beforeStage = null, conflictAgent = null }) => {
+const makeWorld = ({
+  remote,
+  unitPlan,
+  fileFor,
+  beforeStage = null,
+  conflictAgent = null,
+  meta = META,
+  plan = PLAN,
+}) => {
   const world = {
     remote,
     invokes: [],
@@ -142,7 +151,7 @@ const makeWorld = ({ remote, unitPlan, fileFor, beforeStage = null, conflictAgen
   };
 
   const store = {
-    getExecution: async () => ({ ...META, pendingHumanTaskId: world.pendingHumanTaskId }),
+    getExecution: async () => ({ ...meta, pendingHumanTaskId: world.pendingHumanTaskId }),
     updateExecution: async (input) => {
       if (input.status) world.statusWrites.push(input.status);
       return { orchestratorRunId: input.orchestratorRunId ?? null };
@@ -294,7 +303,7 @@ const makeWorld = ({ remote, unitPlan, fileFor, beforeStage = null, conflictAgen
 
   world.deps = {
     store,
-    loadPlan: async () => PLAN,
+    loadPlan: async () => plan,
     invokeRuntime,
     resolveToken: async () => '',
     stopSession: async () => ({ stopped: true }),
@@ -637,4 +646,62 @@ describe('WP6 fixture 3 — conflict RESOLVED by the resolution stage (real git)
     ]);
     expect(world.statusWrites.filter((s) => s === 'SUCCEEDED')).toHaveLength(1);
   });
+});
+
+it('runs preflight after the two MVP v2 approvals and dispatches independent lanes together', async () => {
+  const remote = await initRemote();
+  const approvals = ['intent-capture', 'scope-definition'].map((stageId) => ({
+    stageId,
+    stageInstanceId: `si-${stageId}`,
+    humanValidation: 'required',
+    outputArtifacts: [],
+  }));
+  const preflight = {
+    stageId: MVP_V2_PREFLIGHT,
+    stageInstanceId: 'si-preflight',
+    phase: 'inception',
+    outputArtifacts: [],
+  };
+  const entered = [];
+  let release;
+  const peersReady = new Promise((resolve) => {
+    release = resolve;
+  });
+  const world = makeWorld({
+    remote,
+    meta: { ...META, workflowId: 'mvp-v2', scope: 'mvp-v2' },
+    plan: {
+      ...PLAN,
+      plan: {
+        ...PLAN.plan,
+        stages: [...approvals, PLAN.plan.stages[0], preflight, ...PLAN.plan.stages.slice(1)],
+      },
+    },
+    unitPlan: {
+      units: [
+        { slug: 'foundation', dependsOn: [] },
+        { slug: 'alpha', dependsOn: ['foundation'] },
+        { slug: 'beta', dependsOn: ['foundation'] },
+      ],
+      batches: [['foundation'], ['alpha', 'beta']],
+      walkingSkeleton: 'foundation',
+    },
+    fileFor: (slug) => ({ name: `unit-${slug}.txt`, content: slug }),
+    beforeStage: async ({ unitSlug }) => {
+      if (unitSlug === 'foundation') return;
+      entered.push(unitSlug);
+      if (entered.length === 2) release();
+      await peersReady;
+    },
+  });
+  const run = startRun(world);
+  await answerEngineGate(world, 'eg-validation-si-intent-capture-0');
+  await answerEngineGate(world, 'eg-validation-si-scope-definition-0');
+  expect((await run).getResult()).toEqual({ ok: true, intentId: 'i1', stages: 6 });
+  expect([...world.gates.keys()]).toHaveLength(2);
+  expect(entered.toSorted()).toEqual(['alpha', 'beta']);
+  const stages = world.invokes.filter(({ command }) => command === 'run-stage-start');
+  expect(stages.findIndex(({ stageId }) => stageId === MVP_V2_PREFLIGHT)).toBeLessThan(
+    stages.findIndex(({ unitSlug }) => unitSlug === 'foundation'),
+  );
 });
