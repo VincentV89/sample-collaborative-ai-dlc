@@ -1,12 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import {
+  configuredModelAliases,
   resolveModelId,
   resolveStageModel,
   quorumCliModels,
   machineCliModels,
   CODEX_DEFAULT_MODEL,
 } from '../model-resolver.js';
-import { costForMetrics } from '../../shared/model-pricing.js';
+import { costForMetrics, makePriceResolver } from '../../shared/model-pricing.js';
 import { getDriver } from '../cli/drivers.js';
 
 describe('resolveModelId', () => {
@@ -59,9 +60,52 @@ describe('resolveModelId', () => {
     expect(resolveModelId('opus', { env })).toBe('us.anthropic.claude-opus-4-8');
   });
 
+  it('uses an alias target that already names where it runs as written', () => {
+    const env = {
+      BEDROCK_REGION: 'eu-central-1',
+      AIDLC_MODEL_ALIASES: JSON.stringify({
+        opus: 'global.anthropic.claude-opus-5-5',
+        sonnet: 'jp.anthropic.claude-sonnet-5-5',
+        haiku: 'eu.anthropic.claude-haiku-5-5',
+      }),
+    };
+    expect(resolveModelId('opus', { env })).toBe('global.anthropic.claude-opus-5-5');
+    expect(resolveModelId('sonnet', { env })).toBe('jp.anthropic.claude-sonnet-5-5');
+    expect(resolveModelId('haiku', { env })).toBe('eu.anthropic.claude-haiku-5-5');
+  });
+
+  it('keeps the built-in target for an alias whose override is not a model id', () => {
+    const env = { AWS_REGION: 'us-east-1', AIDLC_MODEL_ALIASES: '{"opus":7,"sonnet":""}' };
+    expect(resolveModelId('opus', { env })).toBe('us.anthropic.claude-opus-4-6-v1');
+    expect(resolveModelId('sonnet', { env })).toBe('us.anthropic.claude-sonnet-4-6');
+  });
+
   it('returns undefined for empty input', () => {
     expect(resolveModelId('', { env: {} })).toBeUndefined();
     expect(resolveModelId(null, { env: {} })).toBeUndefined();
+  });
+});
+
+describe('configuredModelAliases', () => {
+  it('lists only the aliases the deployment configured, as full ids', () => {
+    const env = {
+      BEDROCK_REGION: 'eu-central-1',
+      AIDLC_MODEL_ALIASES:
+        '{"sonnet":"anthropic.claude-sonnet-5-5","opus":"eu.anthropic.claude-opus-5-5"}',
+    };
+    expect(configuredModelAliases({ env })).toEqual({
+      sonnet: 'eu.anthropic.claude-sonnet-5-5',
+      opus: 'eu.anthropic.claude-opus-5-5',
+    });
+  });
+
+  it('is empty when nothing usable is configured, leaving the built-in table internal', () => {
+    for (const AIDLC_MODEL_ALIASES of [undefined, '', '{', 'null', '[]', '{"opus":7}'])
+      expect(configuredModelAliases({ env: { AIDLC_MODEL_ALIASES } })).toEqual({});
+    // The built-in table still resolves for --model.
+    expect(resolveModelId('opus', { env: { AWS_REGION: 'us-east-1' } })).toBe(
+      'us.anthropic.claude-opus-4-6-v1',
+    );
   });
 });
 
@@ -161,9 +205,18 @@ describe('resolveStageModel — Codex uses its OWN model namespace (openai.*)', 
     ).toBe('openai.gpt-6.1-sol');
   });
 
-  it('prices Codex usage recorded with no model configured', () => {
+  it('records a model the price table can price when no Codex model is configured', () => {
     const model = resolveStageModel({ cliModels: {}, cli: 'codex', env });
-    const cost = costForMetrics({ tokensInput: 1_000_000, tokensOutput: 1_000_000 }, model);
+    const priceFor = makePriceResolver({
+      version: 2,
+      region: 'us-east-1',
+      prices: { 'openai.gpt-6.1-sol': { regional: { input: 2.2, output: 11 } } },
+    });
+    const cost = costForMetrics(
+      { tokensInput: 1_000_000, tokensOutput: 1_000_000 },
+      model,
+      priceFor,
+    );
     expect(cost.priced).toBe(true);
     expect(cost.totalCost).toBeCloseTo(2.2 + 11);
   });

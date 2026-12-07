@@ -22,7 +22,9 @@ import {
 import { LOOP_BACK_LIMIT } from './stage-loopback.js';
 import {
   META,
+  NATIVE_ENGINE,
   deliveryKey,
+  maintenanceCursorKey,
   executionMetaKey,
   outputKey,
   workflowCheckpointKey,
@@ -96,6 +98,24 @@ const queryAll = async (ddb, input) => {
   return items;
 };
 
+// queryAll that stops at the first page boundary after `budget` bytes of items
+// (JSON size). `more` is true when the range was not drained; the next page may
+// still be empty.
+const queryUntilBytes = async (ddb, input, budget) => {
+  const items = [];
+  let bytes = 0;
+  let ExclusiveStartKey;
+  do {
+    const page = await ddb.send(new QueryCommand({ ...input, ExclusiveStartKey }));
+    for (const item of page.Items ?? []) {
+      items.push(item);
+      bytes += Buffer.byteLength(JSON.stringify(item));
+    }
+    ExclusiveStartKey = page.LastEvaluatedKey;
+  } while (ExclusiveStartKey && bytes < budget);
+  return { items, more: Boolean(ExclusiveStartKey) };
+};
+
 // META writes that also index the credential binding run as a transaction,
 // so a failed META condition arrives as TransactionCanceledException. Callers
 // expect the single-item ConditionalCheckFailedException, so translate it
@@ -135,6 +155,41 @@ const retryTransactionConflicts = (client) => ({
   },
 });
 
+// A write whose execution id is missing builds the partition `EXEC#undefined`
+// (or `EXEC#`, `EXEC#null`). An UpdateItem or PutItem on that key creates a real
+// row, and the row is picked up by the ACTIVE_EXECUTIONS index like any other, so
+// a single bad caller leaves an orphan execution that blocks deployments until it
+// is deleted by hand. Every command this store sends goes through the client
+// below, and the store builds those commands from its own imports, so the checks
+// can use `instanceof`. Covered: Put, Update and the Put/Update items of a
+// TransactWrite (the store has no BatchWrite Put). Deletes and condition checks
+// stay allowed so an orphan can still be cleaned up.
+const PHANTOM_EXECUTION_PK = /^EXEC#(undefined|null)?$/;
+const phantomExecutionPk = (key) =>
+  typeof key?.pk === 'string' && PHANTOM_EXECUTION_PK.test(key.pk.trim());
+const writesPhantomExecution = (command) => {
+  const input = command?.input ?? {};
+  if (command instanceof PutCommand) return phantomExecutionPk(input.Item);
+  if (command instanceof UpdateCommand) return phantomExecutionPk(input.Key);
+  if (command instanceof TransactWriteCommand) {
+    return (input.TransactItems ?? []).some(
+      (item) => phantomExecutionPk(item.Put?.Item) || phantomExecutionPk(item.Update?.Key),
+    );
+  }
+  return false;
+};
+const rejectPhantomExecutionWrites = (client) => ({
+  send: async (command, ...rest) => {
+    if (writesPhantomExecution(command)) {
+      throw Object.assign(new Error('executionId is required to write execution state'), {
+        name: 'InvalidExecutionIdError',
+        statusCode: 400,
+      });
+    }
+    return client.send(command, ...rest);
+  },
+});
+
 const snapshotCondition = (row, fields) => {
   if (!row) return { ConditionExpression: 'attribute_not_exists(pk)' };
   const names = {};
@@ -152,9 +207,69 @@ const snapshotCondition = (row, fields) => {
   };
 };
 
+// A non-empty DynamoDB string set of grant jtis, or null (pendingGrantRetirements).
+const pendingGrantIdSet = (grantIds) => {
+  const unique = [...new Set((grantIds ?? []).filter((id) => typeof id === 'string' && id))];
+  return unique.length ? new Set(unique) : null;
+};
+
+const laneIdOf = (row) => unitLaneId(row.sectionIndex ?? null, row.slug);
+
+// Key condition for one sparse GSI3 maintenance partition, optionally starting
+// strictly after a GSI3SK. The range condition does not need the row at `after`
+// to still exist, so a sweep resumes past a row that has since left the index.
+// A sweep cursor relies on each GSI3SK being unique within its partition.
+// DynamoDB caps a sort key at 1024 bytes; a longer stored cursor is invalid.
+const MAX_CURSOR_KEY_BYTES = 1024;
+const maintenanceIndexQuery = (partition, after) =>
+  after
+    ? {
+        KeyConditionExpression: 'GSI3PK = :pk AND GSI3SK > :after',
+        ExpressionAttributeValues: { ':pk': partition, ':after': after },
+      }
+    : {
+        KeyConditionExpression: 'GSI3PK = :pk',
+        ExpressionAttributeValues: { ':pk': partition },
+      };
+
+// Paged intents list cursor: GSI1's LastEvaluatedKey, nothing else.
+const LIST_CURSOR_KEYS = ['GSI1PK', 'GSI1SK', 'pk', 'sk'];
+const invalidListCursor = () =>
+  Object.assign(new Error('Intent list cursor is outside its project/status scope'), {
+    statusCode: 400,
+  });
+
+// A full Git object id in lower-case hex: 40 characters (SHA-1) or 64 (SHA-256).
+const GIT_OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+// The record of a native intent's methodology install (recordNativeInstall).
+// The row keeps it for the life of the intent and members are shown the
+// version, so every part is bounded and the shown text holds no control
+// character.
+const NATIVE_INSTALL_KEYS = ['id', 'version', 'sources'];
+const NATIVE_INSTALL_SOURCE_KEYS = ['provider', 'repository', 'ref', 'commit'];
+// The bounds, which the engine-data gateway holds a call to as well.
+const NATIVE_INSTALL_LIMITS = Object.freeze({
+  id: /^[a-z0-9-]{1,64}$/,
+  versionLength: 100,
+  sources: 50,
+  repositoryLength: 500,
+  refLength: 255,
+  controlCharacter: /\p{Cc}/u,
+  whitespaceOrControlCharacter: /[\s\p{Cc}]/u,
+});
+
+// An object whose keys are all among `keys`. A record that is written once is
+// not given a key nobody reads.
+const hasOnlyKeys = (value, keys) =>
+  value !== null &&
+  typeof value === 'object' &&
+  !Array.isArray(value) &&
+  Object.keys(value).every((key) => keys.includes(key));
+
 const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
   if (!client) throw new Error('createProcessStore requires a DynamoDB DocumentClient');
-  const ddb = retryTransactionConflicts(client);
+  const ddb = rejectPhantomExecutionWrites(retryTransactionConflicts(client));
   const table = () => tableName ?? process.env.V2_PROCESS_TABLE;
   const now = () => (clock ? clock() : new Date().toISOString());
   const nextId = () => (ids ? ids() : randomUUID());
@@ -454,6 +569,62 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     ]);
     return item;
   };
+  // Hold an ended run for its unused-branch cleanup (shared/intent-branch-cleanup.js):
+  // the run must still own the execution in one of `statuses`. Until release,
+  // every status or run-ownership write (relaunch, rewind, cancel, repair)
+  // fails its condition, so no new run can re-create branches while this one
+  // deletes them. Returns the claimed META, or null when the run lost it.
+  const claimBranchCleanup = async ({ executionId, projectId, runId, statuses, leaseMs }) => {
+    const ts = now();
+    const leaseUntil = new Date(Date.parse(ts) + leaseMs).toISOString();
+    const values = {
+      ':run': runId,
+      ':project': projectId,
+      ':until': leaseUntil,
+      ':now': ts,
+    };
+    statuses.forEach((status, i) => {
+      values[`:s${i}`] = status;
+    });
+    try {
+      const { Attributes } = await ddb.send(
+        new UpdateCommand({
+          TableName: table(),
+          Key: executionMetaKey(executionId),
+          UpdateExpression: 'SET branchCleanupLeaseUntil = :until',
+          ConditionExpression: `orchestratorRunId = :run AND projectId = :project AND #status IN (${statuses
+            .map((_, i) => `:s${i}`)
+            .join(
+              ', ',
+            )}) AND (attribute_not_exists(branchCleanupLeaseUntil) OR branchCleanupLeaseUntil <= :now) AND (attribute_not_exists(deliveryLeaseUntil) OR deliveryLeaseUntil <= :now)`,
+          ExpressionAttributeNames: { '#status': 'status' },
+          ExpressionAttributeValues: values,
+          ReturnValues: 'ALL_NEW',
+        }),
+      );
+      return Attributes ? { ...Attributes, branchCleanupLeaseUntil: leaseUntil } : null;
+    } catch (error) {
+      if (error?.name === 'ConditionalCheckFailedException') return null;
+      throw error;
+    }
+  };
+  const releaseBranchCleanup = async ({ executionId, runId, leaseUntil }) => {
+    try {
+      await ddb.send(
+        new UpdateCommand({
+          TableName: table(),
+          Key: executionMetaKey(executionId),
+          UpdateExpression: 'REMOVE branchCleanupLeaseUntil',
+          ConditionExpression: 'orchestratorRunId = :run AND branchCleanupLeaseUntil = :until',
+          ExpressionAttributeValues: { ':run': runId, ':until': leaseUntil },
+        }),
+      );
+      return true;
+    } catch (error) {
+      if (error?.name === 'ConditionalCheckFailedException') return false;
+      throw error;
+    }
+  };
   const saveDelivery = async ({ delivery, finished = false, ifUnitPlan }) => {
     const ts = now();
     const item = { ...delivery, updatedAt: ts };
@@ -565,24 +736,33 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
   // `ifOrchestratorRunId` (optional) additionally requires META to still carry
   // that ownership token — a retired orchestrator run (cancel/rewind relaunch)
   // fails the condition instead of clobbering the new run's state.
+  // `ifActiveOrchestratorRunId` also applies the worker ownership status check:
+  // the run must still be RUNNING or WAITING.
   const updateExecution = async ({
     executionId,
     projectId,
     status,
     fromStatus = null,
     ifOrchestratorRunId = null,
+    ifActiveOrchestratorRunId = null,
     ifUpdatedAt,
     ifUnitPlan,
     ifPendingHumanTaskId,
     ownership = null,
     additionalWrites = [],
     orchestratorRunId,
+    gateAttachmentsRunId,
     durableExecutionName,
     durableExecutionArn,
     orchestratorStartedAt,
     orchestratorExpiresAt,
     rewindFromStageId,
     resumeRequired,
+    // A lane repair's recorded relaunch ({ repairId, retiredRunId, sectionIndex,
+    // fromStageId, laneSlugs }): written with the repair's retired-run write,
+    // before any destructive cleanup, so a refused relaunch can be resumed.
+    // null REMOVEs it.
+    repairRelaunch,
     currentPhase,
     currentStage,
     pendingHumanTaskId,
@@ -618,6 +798,14 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     // routed by the intents API, which owns the lifecycle rule and the value
     // normalisation; the store validates shape, like every field here.
     aidlcSettings,
+    // Conversation language (#784): the resolved { tag, englishName,
+    // nativeName }. DRAFT-only, routed by the intents API, which normalises
+    // the value; the store validates shape. null REMOVEs it.
+    conversationLanguage,
+    // The per-CLI model snapshot (shared/cli-models.js). DRAFT-only, routed by
+    // the intents API for a native draft, which validates the values; the store
+    // validates shape. An empty map is stored as null, as create stores it.
+    cliModels,
     // DRAFT-phase editable header fields (the collaborative draft page's
     // auto-save writes these). The intents API only routes them while the
     // intent is DRAFT; the store validates shape, not lifecycle.
@@ -626,6 +814,8 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     scope,
     planWarnings,
     attachments,
+    answerAttachments,
+    pendingGateAttachments,
     pendingAttachmentUploads,
     pendingAttachmentDeletions,
     ifAttachmentRevision = null,
@@ -633,6 +823,10 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     // clearing a resolved marker never drops a newer one for another gate.
     ifResumeRequiredFor = null,
     ifDraftRevision = null,
+    // A relaunch requires META to owe no Gateway grant retirement: the jti set
+    // is removed once emptied (DynamoDB drops an empty set), so absence means
+    // every recorded jti was retired.
+    ifNoPendingGrantRetirements = false,
   }) => {
     const ts = now();
     const sets = ['updatedAt = :ts'];
@@ -776,6 +970,10 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
       sets.push('orchestratorRunId = :orid');
       values[':orid'] = orchestratorRunId;
     }
+    if (gateAttachmentsRunId !== undefined) {
+      sets.push('gateAttachmentsRunId = :garid');
+      values[':garid'] = gateAttachmentsRunId;
+    }
     if (durableExecutionName !== undefined) {
       sets.push('durableExecutionName = :den');
       values[':den'] = durableExecutionName;
@@ -798,6 +996,12 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     }
     // Clearing REMOVEs the marker rather than writing null, so a run that never
     // needed a resume keeps the row shape it always had.
+    if (repairRelaunch === null) {
+      removes.push('repairRelaunch');
+    } else if (repairRelaunch !== undefined) {
+      sets.push('repairRelaunch = :rrl');
+      values[':rrl'] = repairRelaunch;
+    }
     if (resumeRequired === null) {
       removes.push('resumeRequired');
     } else if (resumeRequired !== undefined) {
@@ -887,6 +1091,30 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
         removes.push('aidlcSettings');
       }
     }
+    if (conversationLanguage !== undefined) {
+      if (
+        conversationLanguage !== null &&
+        (typeof conversationLanguage !== 'object' ||
+          Array.isArray(conversationLanguage) ||
+          typeof conversationLanguage.tag !== 'string' ||
+          !conversationLanguage.tag)
+      ) {
+        throw new Error('conversationLanguage must be a { tag, ... } object or null');
+      }
+      if (conversationLanguage) {
+        sets.push('conversationLanguage = :clang');
+        values[':clang'] = conversationLanguage;
+      } else {
+        removes.push('conversationLanguage');
+      }
+    }
+    if (cliModels !== undefined) {
+      if (cliModels !== null && (typeof cliModels !== 'object' || Array.isArray(cliModels))) {
+        throw new Error('cliModels must be a {cli: model} object or null');
+      }
+      sets.push('cliModels = :clm');
+      values[':clm'] = cliModels && Object.keys(cliModels).length ? cliModels : null;
+    }
     if (title !== undefined) {
       if (title !== null && typeof title !== 'string') {
         throw new Error('title must be a string or null');
@@ -913,10 +1141,22 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
       sets.push('planWarnings = :pwn');
       values[':pwn'] = Array.isArray(planWarnings) && planWarnings.length ? planWarnings : null;
     }
-    if (attachments !== undefined) {
-      if (!Array.isArray(attachments)) throw new Error('attachments must be an array');
-      sets.push('attachments = :att');
-      values[':att'] = attachments;
+    if (
+      attachments !== undefined ||
+      answerAttachments !== undefined ||
+      pendingGateAttachments !== undefined
+    ) {
+      for (const [field, value] of Object.entries({
+        attachments,
+        answerAttachments,
+        pendingGateAttachments,
+      })) {
+        if (value === undefined) continue;
+        if (!Array.isArray(value)) throw new Error(`${field} must be an array`);
+        const placeholder = field === 'attachments' ? ':att' : `:${field}`;
+        sets.push(`${field} = ${placeholder}`);
+        values[placeholder] = value;
+      }
       if (!Number.isInteger(ifAttachmentRevision) || ifAttachmentRevision < 0) {
         throw new Error(
           'ifAttachmentRevision must be a non-negative integer when updating attachments',
@@ -945,9 +1185,17 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
       sets.push('draftRevision = :nextDraftRevision');
       values[':nextDraftRevision'] = ifDraftRevision + 1;
     } else if (
-      [title, prompt, scope, composedGrid, policyScope, skipStageIds, aidlcSettings].some(
-        (value) => value !== undefined,
-      )
+      [
+        title,
+        prompt,
+        scope,
+        composedGrid,
+        policyScope,
+        skipStageIds,
+        aidlcSettings,
+        conversationLanguage,
+        cliModels,
+      ].some((value) => value !== undefined)
     ) {
       // Composer/orchestrator changes invalidate a browser's preflight too.
       sets.push('draftRevision = if_not_exists(draftRevision, :draftZero) + :draftOne');
@@ -964,8 +1212,11 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     if (Object.keys(names).length) params.ExpressionAttributeNames = names;
     const conditions = [];
     if (status !== undefined || orchestratorRunId !== undefined) {
+      // A delivery or a branch cleanup in progress holds the run: no relaunch,
+      // rewind, cancel or repair until it releases (or its lease expires).
       conditions.push(
         '(attribute_not_exists(deliveryLeaseUntil) OR deliveryLeaseUntil <= :deliveryNow)',
+        '(attribute_not_exists(branchCleanupLeaseUntil) OR branchCleanupLeaseUntil <= :deliveryNow)',
       );
       values[':deliveryNow'] = ts;
     }
@@ -977,6 +1228,18 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     if (ifOrchestratorRunId) {
       conditions.push('orchestratorRunId = :ifOrid');
       params.ExpressionAttributeValues[':ifOrid'] = ifOrchestratorRunId;
+    }
+    if (ifActiveOrchestratorRunId) {
+      const { ownsRun } = ownershipConditions({
+        executionId,
+        orchestratorRunId: ifActiveOrchestratorRunId,
+      });
+      conditions.push(ownsRun.ConditionExpression);
+      params.ExpressionAttributeNames = {
+        ...params.ExpressionAttributeNames,
+        ...ownsRun.ExpressionAttributeNames,
+      };
+      Object.assign(values, ownsRun.ExpressionAttributeValues);
     }
     if (ifUpdatedAt !== undefined) {
       conditions.push('updatedAt = :ifUpdatedAt');
@@ -992,6 +1255,7 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     }
     if (ifAttachmentRevision !== null) {
       conditions.push(
+        'attribute_exists(pk)',
         '(attribute_not_exists(attachmentRevision) OR attachmentRevision = :ifAttachmentRevision)',
       );
       params.ExpressionAttributeValues[':ifAttachmentRevision'] = ifAttachmentRevision;
@@ -1003,6 +1267,9 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
           : 'draftRevision = :ifDraftRevision',
       );
       values[':ifDraftRevision'] = ifDraftRevision;
+    }
+    if (ifNoPendingGrantRetirements) {
+      conditions.push('attribute_not_exists(pendingGrantRetirements)');
     }
     if (conditions.length) params.ConditionExpression = conditions.join(' AND ');
     const credentialWrites = [];
@@ -1228,6 +1495,99 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     }
   };
 
+  // Fail a stage attempt whose Gateway grant could not be retired. Unlike
+  // failRunningStageAttempt this also overrides the worker's own verdict
+  // (SUCCEEDED, WAITING_FOR_HUMAN): the attempt's outcome is not accepted while
+  // its grant may still be used. Fenced by the attempt's callback id (and, when
+  // given, by the run that dispatched it), so a later retry or resume of the
+  // stage is never touched. Null when the row is absent, already FAILED or
+  // SKIPPED, or owned by another attempt.
+  const failStageAttemptForGrantRetirement = async ({
+    executionId,
+    stageInstanceId,
+    stageCallbackId,
+    orchestratorRunId = null,
+    runtimeError = 'gateway_grant_retirement_failed',
+  }) => {
+    if (!stageCallbackId) {
+      throw new Error('failStageAttemptForGrantRetirement requires stageCallbackId');
+    }
+    const ts = now();
+    try {
+      const { Attributes } = await ddb.send(
+        new UpdateCommand({
+          TableName: table(),
+          Key: stageKey(executionId, stageInstanceId),
+          ConditionExpression:
+            'attribute_exists(pk) AND #state IN (:running, :succeeded, :waiting) AND ' +
+            'stageCallbackId = :callbackId' +
+            (orchestratorRunId
+              ? ' AND (attribute_not_exists(orchestratorRunId) OR orchestratorRunId = :runId)'
+              : ''),
+          UpdateExpression:
+            'SET #state = :failed, updatedAt = :ts, completedAt = :ts, GSI2SK = :g2sk, runtimeError = :err',
+          ExpressionAttributeNames: { '#state': 'state' },
+          ExpressionAttributeValues: {
+            ':running': 'RUNNING',
+            ':succeeded': 'SUCCEEDED',
+            ':waiting': 'WAITING_FOR_HUMAN',
+            ':failed': 'FAILED',
+            ':callbackId': stageCallbackId,
+            ':ts': ts,
+            ':g2sk': executionTypeStateIndex({
+              executionId,
+              type: 'STAGE',
+              state: 'FAILED',
+              id: stageInstanceId,
+            }).GSI2SK,
+            ':err': runtimeError,
+            ...(orchestratorRunId ? { ':runId': orchestratorRunId } : {}),
+          },
+          ReturnValues: 'ALL_NEW',
+        }),
+      );
+      return Attributes;
+    } catch (error) {
+      if (error?.name === 'ConditionalCheckFailedException') return null;
+      throw error;
+    }
+  };
+
+  // Gateway grant jtis whose retirement exhausted its retries, kept on META (a
+  // string set) until a later control-plane action retires them: /start,
+  // rewind, recompose and lane repair retry them before they relaunch the run
+  // (gateway-grant-retirement.js). ADD/DELETE on a set are idempotent, so a
+  // replayed durable step or a repeated request is harmless.
+  const addPendingGrantRetirements = async ({ executionId, grantIds }) => {
+    const grantIdSet = pendingGrantIdSet(grantIds);
+    if (!grantIdSet) return null;
+    await ddb.send(
+      new UpdateCommand({
+        TableName: table(),
+        Key: executionMetaKey(executionId),
+        UpdateExpression: 'ADD pendingGrantRetirements :ids SET updatedAt = :ts',
+        ConditionExpression: 'attribute_exists(pk)',
+        ExpressionAttributeValues: { ':ids': grantIdSet, ':ts': now() },
+      }),
+    );
+    return [...grantIdSet];
+  };
+
+  const clearPendingGrantRetirements = async ({ executionId, grantIds }) => {
+    const grantIdSet = pendingGrantIdSet(grantIds);
+    if (!grantIdSet) return null;
+    await ddb.send(
+      new UpdateCommand({
+        TableName: table(),
+        Key: executionMetaKey(executionId),
+        UpdateExpression: 'DELETE pendingGrantRetirements :ids SET updatedAt = :ts',
+        ConditionExpression: 'attribute_exists(pk)',
+        ExpressionAttributeValues: { ':ids': grantIdSet, ':ts': now() },
+      }),
+    );
+    return [...grantIdSet];
+  };
+
   // Flip a parked stage (WAITING_FOR_HUMAN) back to RUNNING on resume WITHOUT
   // rebuilding the row: startedAt and attempt are preserved (the wall-clock
   // duration spans the whole stage including waits), the open park window
@@ -1371,6 +1731,7 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     ownership = null,
     orchestratorRunId = null,
     ifOrchestratorRunId = null,
+    laneGate = false,
   }) => {
     const id = humanTaskId ?? nextId();
     const item = buildHumanTaskRow({
@@ -1393,6 +1754,7 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
       loopBackReason,
       loopBackStatus,
       loopBackNote,
+      ...(laneGate ? { laneGate: true } : {}),
       now: now(),
     });
     if (ownership) {
@@ -1463,10 +1825,11 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     }
     if (orchestratorRunId) {
       item.orchestratorRunId = orchestratorRunId;
+      // A lane gate parks only its unit: sibling lanes keep running on META's
+      // RUNNING status, so it checks run ownership without parking META.
       await updateExecution({
         executionId,
-        status: 'WAITING',
-        pendingHumanTaskId: id,
+        ...(laneGate ? {} : { status: 'WAITING', pendingHumanTaskId: id }),
         ifOrchestratorRunId: orchestratorRunId,
         additionalWrites: [
           {
@@ -1581,12 +1944,14 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     answeredBy,
     answeredByName,
     answeredAt,
+    attachments,
   }) => ({
     TableName: table(),
     Key: humanTaskKey(executionId, humanTaskId),
     ConditionExpression: '#status = :pending',
     UpdateExpression:
-      'SET #status = :status, answer = :answer, answeredBy = :by, answeredByName = :byName, answeredAt = :ts, GSI2SK = :g2sk',
+      'SET #status = :status, answer = :answer, answeredBy = :by, answeredByName = :byName, answeredAt = :ts, GSI2SK = :g2sk' +
+      (attachments?.length ? ', attachments = :attachments' : ''),
     ExpressionAttributeNames: { '#status': 'status' },
     ExpressionAttributeValues: {
       ':pending': 'pending',
@@ -1595,6 +1960,7 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
       ':by': answeredBy ?? null,
       ':byName': answeredByName ?? null,
       ':ts': answeredAt,
+      ...(attachments?.length ? { ':attachments': attachments } : {}),
       ':g2sk': executionTypeStateIndex({
         executionId,
         type: 'HUMAN',
@@ -1604,22 +1970,35 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     },
   });
 
-  const humanTaskAnswerOwnershipChecks = ({
-    executionId,
-    ifOrchestratorRunId,
-    ifStageCallbackId,
-    stageInstanceId,
-  }) => {
-    if (!ifOrchestratorRunId) return [];
+  const humanTaskAnswerOwnershipChecks = (
+    { executionId, ifOrchestratorRunId, ifStageCallbackId, ifStageAttempt, stageInstanceId },
+    { includeRun = true } = {},
+  ) => {
+    if (!ifOrchestratorRunId && ifStageAttempt === undefined) return [];
     const { ownsRun, ownsStage } = ownershipConditions({
       executionId,
       orchestratorRunId: ifOrchestratorRunId,
       stageInstanceId,
       stageCallbackId: ifStageCallbackId,
     });
+    if (ifStageAttempt !== undefined && stageInstanceId) {
+      const attemptCondition =
+        ifStageAttempt === 0
+          ? '(attribute_not_exists(attempt) OR attempt = :ownedAttempt)'
+          : 'attempt = :ownedAttempt';
+      ownsStage.ConditionExpression = ifStageCallbackId
+        ? `${ownsStage.ConditionExpression} AND ${attemptCondition}`
+        : `attribute_exists(pk) AND ${attemptCondition}`;
+      ownsStage.ExpressionAttributeValues = {
+        ...(ifStageCallbackId ? ownsStage.ExpressionAttributeValues : {}),
+        ':ownedAttempt': ifStageAttempt,
+      };
+    }
     return [
-      { ConditionCheck: ownsRun },
-      ...(ifStageCallbackId && stageInstanceId ? [{ ConditionCheck: ownsStage }] : []),
+      ...(ifOrchestratorRunId && includeRun ? [{ ConditionCheck: ownsRun }] : []),
+      ...((ifStageCallbackId || ifStageAttempt !== undefined) && stageInstanceId
+        ? [{ ConditionCheck: ownsStage }]
+        : []),
     ];
   };
 
@@ -1628,6 +2007,20 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
   const answerHumanTask = async (input) => {
     try {
       const update = humanTaskAnswerUpdate({ ...input, answeredAt: now() });
+      if (input.attachmentUpdate) {
+        // The META update checks active run ownership; retain only the
+        // stage check so the transaction never targets META twice.
+        await updateExecution({
+          executionId: input.executionId,
+          ...input.attachmentUpdate,
+          ifActiveOrchestratorRunId: input.ifOrchestratorRunId,
+          additionalWrites: [
+            ...humanTaskAnswerOwnershipChecks(input, { includeRun: false }),
+            { Update: update },
+          ],
+        });
+        return getHumanTask(input.executionId, input.humanTaskId, { consistentRead: true });
+      }
       if (input.ifOrchestratorRunId) {
         await transact([...humanTaskAnswerOwnershipChecks(input), { Update: update }]);
         // Transactions have no ALL_NEW. Read the committed callback, which may
@@ -1659,8 +2052,7 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
       now: ts,
     });
     try {
-      await transact([
-        ...humanTaskAnswerOwnershipChecks(answerInput),
+      const writes = [
         { Update: humanTaskAnswerUpdate({ ...answerInput, answeredAt: ts }) },
         {
           Put: {
@@ -1669,7 +2061,20 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
             ConditionExpression: 'attribute_not_exists(pk) AND attribute_not_exists(sk)',
           },
         },
-      ]);
+      ];
+      if (answerInput.attachmentUpdate) {
+        await updateExecution({
+          executionId: answerInput.executionId,
+          ...answerInput.attachmentUpdate,
+          ifActiveOrchestratorRunId: answerInput.ifOrchestratorRunId,
+          additionalWrites: [
+            ...humanTaskAnswerOwnershipChecks(answerInput, { includeRun: false }),
+            ...writes,
+          ],
+        });
+      } else {
+        await transact([...humanTaskAnswerOwnershipChecks(answerInput), ...writes]);
+      }
       return {
         answered: await getHumanTask(answerInput.executionId, answerInput.humanTaskId, {
           consistentRead: true,
@@ -2200,6 +2605,84 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     }
   };
 
+  // A stage's usage samples and its Claude session's usage totals so far
+  // (`cliUsageTotals`: `{ sessionId, totals }`, per model, kept on the stage
+  // row), in one transaction: a resumed run subtracts the totals, so they must
+  // be those of the spend recorded (cli/claude-usage.js). With ownership it is
+  // fenced to the stage attempt, as its other writes are. `requestId` and
+  // `recordedAt` name the write: the samples' keys derive from them and each
+  // is written only if absent, so repeating a write that already landed
+  // returns its rows without counting them twice. A fence that refuses it says
+  // which (`code`): `run_fence` when the execution is no longer this run's or
+  // no longer live (cancelled), `stage_fence` when the stage attempt was
+  // replaced. Never creates the stage row.
+  const recordStageUsage = async ({
+    executionId,
+    stageInstanceId,
+    unitSlug = null,
+    sectionIndex = null,
+    samples = [],
+    cliUsageTotals = null,
+    requestId,
+    recordedAt,
+    ownership = null,
+  }) => {
+    if (ownership && ownership.stageInstanceId !== stageInstanceId) {
+      throw new Error('recordStageUsage ownership names another stage');
+    }
+    const rows = samples.map((sample, index) =>
+      buildMetricRow({
+        executionId,
+        stageInstanceId,
+        unitSlug,
+        sectionIndex,
+        metricId: `${requestId}-${index}`,
+        metrics: sample.metrics,
+        resolvedModel: sample.resolvedModel ?? null,
+        creditRate: sample.creditRate ?? null,
+        measured: sample.measured === true,
+        incomplete: sample.incomplete === true,
+        now: recordedAt,
+      }),
+    );
+    const writes = [
+      ...rows.map((Item) => ({
+        Put: { TableName: table(), Item, ConditionExpression: 'attribute_not_exists(pk)' },
+      })),
+      ...(cliUsageTotals
+        ? [
+            {
+              Update: {
+                TableName: table(),
+                Key: stageKey(executionId, stageInstanceId),
+                UpdateExpression: 'SET cliUsageTotals = :t',
+                ConditionExpression: 'attribute_exists(pk)',
+                ExpressionAttributeValues: { ':t': cliUsageTotals },
+              },
+            },
+          ]
+        : []),
+    ];
+    if (!writes.length) return [];
+    // Item positions in the transaction: writeStageAttempt puts its run check
+    // first, then a stage check unless the totals update carries it.
+    const fenced = Boolean(ownership);
+    const firstPut = fenced ? (cliUsageTotals ? 1 : 2) : 0;
+    try {
+      if (fenced) await writeStageAttempt({ executionId, ownership, writes });
+      else await transact(writes);
+    } catch (error) {
+      const reasons = error?.cause?.CancellationReasons;
+      if (error?.name !== 'ConditionalCheckFailedException' || !Array.isArray(reasons)) throw error;
+      const failed = (index) => reasons[index]?.Code === 'ConditionalCheckFailed';
+      if (rows.length && rows.every((_, index) => failed(firstPut + index))) return rows;
+      if (fenced && failed(0)) error.code = 'run_fence';
+      else if (fenced) error.code = 'stage_fence';
+      throw error;
+    }
+    return rows;
+  };
+
   const recordMetric = async ({
     executionId,
     stageInstanceId,
@@ -2208,6 +2691,8 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     metrics,
     resolvedModel = null,
     creditRate = null,
+    measured = false,
+    incomplete = false,
   }) => {
     const item = buildMetricRow({
       executionId,
@@ -2218,6 +2703,8 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
       metrics,
       resolvedModel,
       creditRate,
+      measured,
+      incomplete,
       now: now(),
     });
     await ddb.send(new PutCommand({ TableName: table(), Item: item }));
@@ -2456,7 +2943,7 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
   // Paginated: output partitions routinely exceed one 1MB Query page.
   // OUTPUT_SEQ_MAX is the largest sequence the 12-digit padded SK holds.
   const OUTPUT_SEQ_MAX = 999_999_999_999;
-  const getOutputs = async (
+  const outputsQuery = (
     executionId,
     { stageInstanceId, filterByStage = stageInstanceId !== undefined, afterSeq = null } = {},
   ) => {
@@ -2467,7 +2954,7 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     } else {
       // seq > afterSeq ⇔ seq >= floor(afterSeq) + 1 for integer sequences.
       const first = Math.max(0, Math.floor(Number(afterSeq)) + 1);
-      if (first > OUTPUT_SEQ_MAX) return [];
+      if (first > OUTPUT_SEQ_MAX) return null;
       keyCondition = 'pk = :pk AND sk BETWEEN :from AND :to';
       values[':from'] = outputKey(executionId, first).sk;
       values[':to'] = outputKey(executionId, OUTPUT_SEQ_MAX).sk;
@@ -2482,15 +2969,41 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
         values[':sid'] = stageInstanceId;
       }
     }
-    return queryAll(ddb, {
+    return {
       TableName: table(),
       KeyConditionExpression: keyCondition,
       ...(filters.length > 0
         ? { FilterExpression: filters.map((f) => `(${f})`).join(' AND ') }
         : {}),
       ExpressionAttributeValues: values,
-    });
+    };
   };
+
+  const getOutputs = async (executionId, options) => {
+    const input = outputsQuery(executionId, options);
+    return input ? queryAll(ddb, input) : [];
+  };
+
+  // getOutputs bounded to about `maxBytes` of matching rows (plus at most one
+  // 1MB Query page), in seq order: { items, more }. A long run's transcript is
+  // tens of MB, more than a Lambda response can return.
+  const getOutputsPage = async (executionId, { maxBytes, ...options }) => {
+    const input = outputsQuery(executionId, options);
+    return input ? queryUntilBytes(ddb, input, maxBytes) : { items: [], more: false };
+  };
+
+  // A project's executions on GSI1, optionally one status. Shared by the
+  // drained and the paged list so both read the same rows.
+  const projectExecutionsQuery = (projectId, status) => ({
+    TableName: table(),
+    IndexName: 'GSI1',
+    KeyConditionExpression: status ? 'GSI1PK = :pk AND begins_with(GSI1SK, :sk)' : 'GSI1PK = :pk',
+    ExpressionAttributeValues: {
+      ':pk': projectPk(projectId),
+      ...(status ? { ':sk': `STATUS#${status}#` } : {}),
+    },
+    ScanIndexForward: false, // newest first within a status
+  });
 
   // List a project's executions (intents) newest-first via GSI1. Optionally
   // filter to a single status. Returns the META rows only — the intents list
@@ -2499,30 +3012,109 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
   // unbounded user prompt — without the drain, a project with large prompts
   // would silently list fewer intents than exist.
   const listProjectExecutions = async ({ projectId, status = null, limit = 100 } = {}) => {
-    const values = { ':pk': projectPk(projectId) };
-    let keyCond = 'GSI1PK = :pk';
-    if (status) {
-      keyCond += ' AND begins_with(GSI1SK, :sk)';
-      values[':sk'] = `STATUS#${status}#`;
-    }
+    const query = projectExecutionsQuery(projectId, status);
     const items = [];
     let ExclusiveStartKey;
     do {
       const page = await ddb.send(
-        new QueryCommand({
-          TableName: table(),
-          IndexName: 'GSI1',
-          KeyConditionExpression: keyCond,
-          ExpressionAttributeValues: values,
-          ScanIndexForward: false, // newest first
-          Limit: limit - items.length,
-          ExclusiveStartKey,
-        }),
+        new QueryCommand({ ...query, Limit: limit - items.length, ExclusiveStartKey }),
       );
       items.push(...(page.Items ?? []));
       ExclusiveStartKey = page.LastEvaluatedKey;
     } while (ExclusiveStartKey && items.length < limit);
     return items;
+  };
+
+  // One page of listProjectExecutions: a single Query, so a request reads at
+  // most `limit` rows and 1MB however many intents the project has. `cursor`
+  // is the previous page's LastEvaluatedKey. Only its four key attributes are
+  // accepted, and one from another project or status filter is refused
+  // instead of being handed to DynamoDB.
+  const listProjectExecutionsPage = async ({ projectId, status = null, limit = 50, cursor }) => {
+    let ExclusiveStartKey;
+    if (cursor) {
+      const keys = Object.keys(cursor).toSorted();
+      if (
+        keys.length !== LIST_CURSOR_KEYS.length ||
+        !LIST_CURSOR_KEYS.every((key, i) => keys[i] === key) ||
+        !LIST_CURSOR_KEYS.every((key) => typeof cursor[key] === 'string' && cursor[key]) ||
+        cursor.GSI1PK !== projectPk(projectId) ||
+        !cursor.GSI1SK.startsWith(status ? `STATUS#${status}#` : 'STATUS#')
+      ) {
+        throw invalidListCursor();
+      }
+      ExclusiveStartKey = Object.fromEntries(LIST_CURSOR_KEYS.map((key) => [key, cursor[key]]));
+    }
+    let page;
+    try {
+      page = await ddb.send(
+        new QueryCommand({
+          ...projectExecutionsQuery(projectId, status),
+          Limit: limit,
+          ExclusiveStartKey,
+        }),
+      );
+    } catch (err) {
+      // A well-formed key DynamoDB still refuses (an invalid starting key).
+      if (ExclusiveStartKey && err?.name === 'ValidationException') throw invalidListCursor();
+      throw err;
+    }
+    return { items: page.Items ?? [], cursor: page.LastEvaluatedKey ?? null };
+  };
+
+  const listCompletionAuditPage = async ({
+    projectId,
+    status = 'SUCCEEDED',
+    from,
+    to,
+    limit = 50,
+    cursor,
+  }) => {
+    if (
+      !projectId ||
+      !['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(status) ||
+      !Number.isFinite(Date.parse(from)) ||
+      !Number.isFinite(Date.parse(to)) ||
+      from >= to ||
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > 100
+    ) {
+      throw new Error(
+        'Completion audit requires project, terminal status, ISO time bounds and limit 1..100',
+      );
+    }
+    const prefix = `STATUS#${status}#STARTED#`;
+    const lower = `${prefix}${from}#`;
+    const upper = `${prefix}${to}#`;
+    if (
+      cursor &&
+      (cursor.GSI1PK !== projectPk(projectId) ||
+        typeof cursor.GSI1SK !== 'string' ||
+        cursor.GSI1SK < lower ||
+        cursor.GSI1SK >= upper)
+    ) {
+      throw new Error('Completion audit cursor is outside its project/status/time scope');
+    }
+    const page = await ddb.send(
+      new QueryCommand({
+        TableName: table(),
+        IndexName: 'GSI1',
+        KeyConditionExpression: 'GSI1PK = :pk AND GSI1SK BETWEEN :from AND :to',
+        ExpressionAttributeValues: { ':pk': projectPk(projectId), ':from': lower, ':to': upper },
+        ProjectionExpression: 'executionId, intentId, projectId, startedAt, pk, sk, GSI1PK, GSI1SK',
+        Limit: limit,
+        ...(cursor ? { ExclusiveStartKey: cursor } : {}),
+        ScanIndexForward: true,
+      }),
+    );
+    return {
+      items: (page.Items ?? []).map((item) => ({
+        ...item,
+        cursor: { pk: item.pk, sk: item.sk, GSI1PK: item.GSI1PK, GSI1SK: item.GSI1SK },
+      })),
+      cursor: page.LastEvaluatedKey ?? null,
+    };
   };
 
   // Completion does not need outputs, model prompts, metrics or graph state.
@@ -2575,7 +3167,7 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     return records;
   };
 
-  const listActiveExecutions = async ({ limit = Infinity } = {}) => {
+  const listActiveExecutions = async ({ limit = Infinity, after = null } = {}) => {
     const items = [];
     let ExclusiveStartKey;
     do {
@@ -2583,8 +3175,7 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
         new QueryCommand({
           TableName: table(),
           IndexName: 'GSI3',
-          KeyConditionExpression: 'GSI3PK = :pk',
-          ExpressionAttributeValues: { ':pk': ACTIVE_EXECUTIONS_INDEX_PK },
+          ...maintenanceIndexQuery(ACTIVE_EXECUTIONS_INDEX_PK, after),
           ...(Number.isFinite(limit) ? { Limit: limit - items.length } : {}),
           ExclusiveStartKey,
         }),
@@ -2595,27 +3186,74 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     return items;
   };
 
-  const listStaleActiveExecutions = async ({
-    statuses = ['WAITING', 'RUNNING'],
-    nowIso,
-    timeoutSeconds,
-    limit = 100,
-  } = {}) => {
-    const nowMs = Date.parse(nowIso ?? now());
-    const timeoutMs = Number(timeoutSeconds) * 1000;
-    const legacyCutoff =
-      Number.isFinite(nowMs) && Number.isFinite(timeoutMs)
-        ? new Date(nowMs - timeoutMs).toISOString()
-        : null;
-    const statusSet = new Set(statuses);
-    const rows = await listActiveExecutions({ limit });
-    return rows
-      .filter((row) => statusSet.has(row.status))
-      .filter((row) => {
-        if (row.orchestratorExpiresAt) return row.orchestratorExpiresAt <= (nowIso ?? now());
-        return legacyCutoff ? (row.orchestratorStartedAt ?? row.startedAt) <= legacyCutoff : false;
-      })
-      .slice(0, limit);
+  // Where a scheduled sweep resumes: the last GSI3SK it claimed (null = start
+  // of the partition), the write version, and when the current lap began.
+  // version 0 means the cursor was never written. A stored cursor this code
+  // could not have written (a non-integer version, an `after` that is not a
+  // key) comes back as `invalid` from the start of the partition, so the
+  // caller replaces it instead of failing its version check on every tick.
+  const getMaintenanceCursor = async (sweep) => {
+    const { Item } = await ddb.send(
+      new GetCommand({
+        TableName: table(),
+        Key: maintenanceCursorKey(sweep),
+        ConsistentRead: true,
+      }),
+    );
+    if (!Item) return { after: null, version: 0, lapStartedAt: null };
+    const after = Item.after ?? null;
+    const valid =
+      Number.isInteger(Item.version) &&
+      Item.version > 0 &&
+      (after === null ||
+        (typeof after === 'string' && Buffer.byteLength(after) <= MAX_CURSOR_KEY_BYTES));
+    if (!valid) return { after: null, version: 0, lapStartedAt: null, invalid: true };
+    return {
+      after,
+      version: Item.version,
+      lapStartedAt: Number.isFinite(Date.parse(Item.lapStartedAt)) ? Item.lapStartedAt : null,
+    };
+  };
+
+  // Moves the cursor only if no other sweep moved it since `version` was read.
+  // Returns false when another sweep won; the caller then leaves the rows alone.
+  // `replaceInvalid` overwrites a cursor read as invalid without a condition:
+  // its stored version cannot be matched, and at worst two ticks both start
+  // the lap over.
+  const moveMaintenanceCursor = async ({
+    sweep,
+    after = null,
+    version,
+    lapStartedAt = null,
+    replaceInvalid = false,
+  }) => {
+    const condition = replaceInvalid
+      ? {}
+      : version === 0
+        ? { ConditionExpression: 'attribute_not_exists(pk)' }
+        : {
+            ConditionExpression: 'version = :version',
+            ExpressionAttributeValues: { ':version': version },
+          };
+    try {
+      await ddb.send(
+        new PutCommand({
+          TableName: table(),
+          Item: {
+            ...maintenanceCursorKey(sweep),
+            after,
+            version: version + 1,
+            lapStartedAt,
+            updatedAt: now(),
+          },
+          ...condition,
+        }),
+      );
+      return true;
+    } catch (error) {
+      if (error?.name === 'ConditionalCheckFailedException') return false;
+      throw error;
+    }
   };
 
   // Patch the intent-config fields on an existing META row (prompt/branch/etc.)
@@ -2653,6 +3291,138 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
         Key: executionMetaKey(executionId),
         UpdateExpression: `SET ${sets.join(', ')}`,
         ExpressionAttributeValues: values,
+        ReturnValues: 'ALL_NEW',
+      }),
+    );
+    return Attributes;
+  };
+
+  // The commit each repository of a native intent starts on, recorded when its
+  // workspace has been prepared. Delivery counts the intent's local work from
+  // these commits, and the record is the mark that the checkout is complete.
+  // It is written once: a second preparation must not move a starting point
+  // that work was already counted from. `startCommit` is null for a repository
+  // without any commit. Refused with ConditionalCheckFailedException when the
+  // execution is missing, is not native, or already has the record.
+  const recordNativeWorkspace = async ({ executionId, repos }) => {
+    if (!Array.isArray(repos) || repos.length === 0) {
+      throw new Error('repos must be a non-empty array of { repo, startCommit }');
+    }
+    const named = new Set();
+    const recorded = repos.map((entry) => {
+      const { repo, startCommit } = entry ?? {};
+      if (typeof repo !== 'string' || !repo) throw new Error('repo must be a non-empty string');
+      if (named.has(repo)) throw new Error(`repo ${repo} must be named once`);
+      named.add(repo);
+      if (
+        startCommit !== null &&
+        (typeof startCommit !== 'string' || !GIT_OBJECT_ID.test(startCommit))
+      ) {
+        throw new Error('startCommit must be a full lower-case Git object id or null');
+      }
+      return { repo, startCommit };
+    });
+    const ts = now();
+    const { Attributes } = await ddb.send(
+      new UpdateCommand({
+        TableName: table(),
+        Key: executionMetaKey(executionId),
+        UpdateExpression: 'SET nativeWorkspace = :workspace, updatedAt = :ts',
+        ConditionExpression:
+          'attribute_exists(pk) AND #engine = :native AND attribute_not_exists(nativeWorkspace)',
+        ExpressionAttributeNames: { '#engine': 'engine' },
+        ExpressionAttributeValues: {
+          ':workspace': { repos: recorded, preparedAt: ts },
+          ':native': NATIVE_ENGINE,
+          ':ts': ts,
+        },
+        ReturnValues: 'ALL_NEW',
+      }),
+    );
+    return Attributes;
+  };
+
+  // What the prepare step of a native intent installed of its methodology:
+  // the methodology, what it calls its version, and the commit each repository
+  // was taken at, the methodology's own first. `ref` is null where the setting
+  // named a commit. The record is the mark that the install is complete:
+  // prepare installs when it is absent and touches nothing when it is present,
+  // so it is written once. The install comes after the checkouts, so the row
+  // must already hold `nativeWorkspace`. Refused with
+  // ConditionalCheckFailedException when the execution is missing, is not
+  // native, has no `nativeWorkspace`, or already has the record.
+  const recordNativeInstall = async ({ executionId, install }) => {
+    if (!hasOnlyKeys(install, NATIVE_INSTALL_KEYS)) {
+      throw new Error('install must be { id, version, sources } and nothing else');
+    }
+    const { id, version, sources } = install;
+    if (typeof id !== 'string' || !NATIVE_INSTALL_LIMITS.id.test(id)) {
+      throw new Error('id must be 1 to 64 lower-case letters, digits or "-"');
+    }
+    if (
+      typeof version !== 'string' ||
+      !version ||
+      version.length > NATIVE_INSTALL_LIMITS.versionLength ||
+      NATIVE_INSTALL_LIMITS.controlCharacter.test(version)
+    ) {
+      throw new Error(
+        `version must be 1 to ${NATIVE_INSTALL_LIMITS.versionLength} characters, none a control character`,
+      );
+    }
+    if (
+      !Array.isArray(sources) ||
+      sources.length === 0 ||
+      sources.length > NATIVE_INSTALL_LIMITS.sources
+    ) {
+      throw new Error(`sources must be a list of 1 to ${NATIVE_INSTALL_LIMITS.sources} entries`);
+    }
+    const recorded = sources.map((entry) => {
+      if (!hasOnlyKeys(entry, NATIVE_INSTALL_SOURCE_KEYS)) {
+        throw new Error('source must be { provider?, repository, ref, commit } and nothing else');
+      }
+      const { provider, repository, ref, commit } = entry;
+      if (provider !== undefined && (typeof provider !== 'string' || !provider)) {
+        throw new Error('provider must be a non-empty string or absent');
+      }
+      if (
+        typeof repository !== 'string' ||
+        !repository ||
+        repository.length > NATIVE_INSTALL_LIMITS.repositoryLength
+      ) {
+        throw new Error(
+          `repository must be 1 to ${NATIVE_INSTALL_LIMITS.repositoryLength} characters`,
+        );
+      }
+      if (
+        ref !== null &&
+        (typeof ref !== 'string' ||
+          !ref ||
+          ref.length > NATIVE_INSTALL_LIMITS.refLength ||
+          NATIVE_INSTALL_LIMITS.whitespaceOrControlCharacter.test(ref))
+      ) {
+        throw new Error(
+          `ref must be null or 1 to ${NATIVE_INSTALL_LIMITS.refLength} characters, none whitespace or a control character`,
+        );
+      }
+      if (typeof commit !== 'string' || !GIT_OBJECT_ID.test(commit)) {
+        throw new Error('commit must be a full lower-case Git object id');
+      }
+      return { ...(provider === undefined ? {} : { provider }), repository, ref, commit };
+    });
+    const ts = now();
+    const { Attributes } = await ddb.send(
+      new UpdateCommand({
+        TableName: table(),
+        Key: executionMetaKey(executionId),
+        UpdateExpression: 'SET nativeInstall = :install, updatedAt = :ts',
+        ConditionExpression:
+          'attribute_exists(pk) AND #engine = :native AND attribute_exists(nativeWorkspace) AND attribute_not_exists(nativeInstall)',
+        ExpressionAttributeNames: { '#engine': 'engine' },
+        ExpressionAttributeValues: {
+          ':install': { id, version, sources: recorded, installedAt: ts },
+          ':native': NATIVE_ENGINE,
+          ':ts': ts,
+        },
         ReturnValues: 'ALL_NEW',
       }),
     );
@@ -2745,7 +3515,6 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
       return i < 0 ? 0 : i;
     };
     const existing = await listUnits(executionId);
-    const laneIdOf = (row) => unitLaneId(row.sectionIndex ?? null, row.slug);
     const byLane = new Map(existing.map((r) => [laneIdOf(r), r]));
     const created = [];
     const updated = [];
@@ -3041,7 +3810,7 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     }
   };
 
-  const listUnitPrWaits = async ({ limit = 100 } = {}) => {
+  const listUnitPrWaits = async ({ limit = 100, after = null } = {}) => {
     const items = [];
     let ExclusiveStartKey;
     do {
@@ -3049,8 +3818,7 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
         new QueryCommand({
           TableName: table(),
           IndexName: 'GSI3',
-          KeyConditionExpression: 'GSI3PK = :pk',
-          ExpressionAttributeValues: { ':pk': PR_WAITS_INDEX_PK },
+          ...maintenanceIndexQuery(PR_WAITS_INDEX_PK, after),
           Limit: limit - items.length,
           ExclusiveStartKey,
         }),
@@ -3649,6 +4417,20 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     return Attributes ?? null;
   };
 
+  // Approval guidance needs only stage lifetimes and gate decisions. Bound the
+  // reads by key so dispatch cost does not grow with tool reads or event history.
+  const getApprovalGuidanceRecords = async (executionId) => {
+    const read = (prefix) =>
+      queryAll(ddb, {
+        TableName: table(),
+        KeyConditionExpression: 'pk = :pk AND begins_with(sk, :p)',
+        ExpressionAttributeValues: { ':pk': executionPk(executionId), ':p': prefix },
+        ConsistentRead: true,
+      });
+    const [stages, humanTasks] = await Promise.all([read('STAGE#'), read('HUMAN#')]);
+    return { stages, humanTasks };
+  };
+
   // Read every record for an execution, grouped by type (for the resume lambda /
   // admin / restore-on-reload). Fully paginated — see queryAll.
   //
@@ -3770,6 +4552,8 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     getExecution,
     getDelivery,
     claimDelivery,
+    claimBranchCleanup,
+    releaseBranchCleanup,
     saveDelivery,
     putWorkflowCheckpoint,
     getWorkflowCheckpoint,
@@ -3781,6 +4565,9 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     getStage,
     updateStageState,
     failRunningStageAttempt,
+    failStageAttemptForGrantRetirement,
+    addPendingGrantRetirements,
+    clearPendingGrantRetirements,
     resumeStageRow,
     appendEvent,
     listEvents,
@@ -3802,6 +4589,7 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     setLoopBackRecommendation,
     setCommitDescription,
     recordCommitDescriptionUse,
+    recordStageUsage,
     recordMetric,
     recordGraphRead,
     recordSensorRun,
@@ -3812,11 +4600,17 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     raiseStageCounter,
     appendOutput,
     getOutputs,
+    getOutputsPage,
     listProjectExecutions,
+    listProjectExecutionsPage,
     getCompletionRecords,
+    listCompletionAuditPage,
     listActiveExecutions,
-    listStaleActiveExecutions,
+    getMaintenanceCursor,
+    moveMaintenanceCursor,
     patchExecutionConfig,
+    recordNativeWorkspace,
+    recordNativeInstall,
     putUnitPlan,
     getUnitPlan,
     getUnit,
@@ -3851,8 +4645,9 @@ const createProcessStore = ({ ddb: client, tableName, clock, ids } = {}) => {
     claimTrackerSync,
     updateTrackerSync,
     getExecutionRecords,
+    getApprovalGuidanceRecords,
   };
 };
 
-export { createProcessStore, isTransactionConflict };
+export { createProcessStore, isTransactionConflict, GIT_OBJECT_ID, NATIVE_INSTALL_LIMITS };
 export default { createProcessStore };

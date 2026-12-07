@@ -134,12 +134,12 @@ output "s3_bucket_name" {
 # VPC Endpoints
 output "s3_endpoint_id" {
   description = "S3 VPC endpoint ID"
-  value       = module.vpc_endpoints.s3_endpoint_id
+  value       = one(module.vpc_endpoints[*].s3_endpoint_id)
 }
 
 output "dynamodb_endpoint_id" {
   description = "DynamoDB VPC endpoint ID"
-  value       = module.vpc_endpoints.dynamodb_endpoint_id
+  value       = one(module.vpc_endpoints[*].dynamodb_endpoint_id)
 }
 
 # S3 Buckets
@@ -216,7 +216,7 @@ output "blocks_table_arn" {
 
 # Building Blocks
 output "seed_blocks_lambda_name" {
-  description = "Name of the one-shot baseline seed Lambda. Invoke via `aws lambda invoke` after deploy; see lambda/seed-blocks/index.js for the payload contract."
+  description = "Name of the seed and release-preparation Lambda. Deployment scripts prepare official releases automatically; direct Terraform users run scripts/prepare-aidlc-releases.mjs after apply."
   value       = module.lambda.seed_blocks_lambda_name
 }
 
@@ -239,6 +239,11 @@ output "neptune_cluster_reader_endpoint" {
 output "neptune_cluster_port" {
   description = "Neptune cluster port"
   value       = module.neptune.cluster_port
+}
+
+output "neptune_instance_class" {
+  description = "Neptune instance class managed by Terraform (a change pending for the maintenance window is not reflected)"
+  value       = module.neptune.instance_class
 }
 
 output "neptune_security_group_id" {
@@ -297,6 +302,16 @@ output "yjs_image_uri" {
 output "yjs_image_tag" {
   description = "Image tag (hash) for the deployed yjs-server image"
   value       = module.yjs_server.yjs_image_tag
+}
+
+output "os_packages_epoch" {
+  description = "OS package epoch of the images built during apply; empty when they are rebuilt only on source changes"
+  value       = var.os_packages_epoch
+}
+
+output "prebuilt_images" {
+  description = "Images deployed from a pre-built tag (agentcore_image_tag, yjs_image_tag); the OS package epoch does not rebuild them"
+  value       = compact([var.agentcore_image_tag == null ? "" : "agentcore", var.yjs_image_tag == null ? "" : "yjs"])
 }
 
 output "yjs_scaling" {
@@ -432,4 +447,9 @@ output "notification_event_bus_name" {
 output "notification_event_bus_arn" {
   description = "Notification event bus ARN, or empty when notification_events_enabled is false"
   value       = module.lambda.notification_event_bus_arn
+}
+
+output "azure_devops_oauth_secret_name" {
+  description = "Name of the Secrets Manager secret holding the Azure Repos OAuth client_id/client_secret"
+  value       = module.git.azure_devops_oauth_secret_name
 }

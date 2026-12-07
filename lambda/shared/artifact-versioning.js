@@ -142,20 +142,86 @@ export const sameLogicalArtifact = (row, identity) => {
   return true;
 };
 
-export const readIntentArtifactEntries = async (g, intentId) => {
+// `withContent: false` skips the bodies, for callers that only need metadata.
+export const readIntentArtifactEntries = async (g, intentId, { withContent = true } = {}) => {
   const rows = await g
     .V()
     .has('Intent', 'id', intentId)
     .out('CONTAINS')
     .hasLabel('Artifact')
+    // A CONTAINS edge alone is not ownership: only the intent's own rows count.
+    .has('intent_id', intentId)
     .project('vertexId', 'props')
     .by(T.id)
-    .by(__.valueMap(true))
+    .by(
+      withContent
+        ? __.valueMap(true)
+        : __.properties().not(__.hasKey('content')).group().by(__.key()).by(__.value()),
+    )
     .toList();
   return rows.map((row) => ({
     vertexId: row.get('vertexId'),
     ...flattenVertexMap(row.get('props')),
   }));
+};
+
+// Every property artifactLogicalKeyFromRow, compareNewest and the supersession
+// filter read, so heads can be selected without loading artifact bodies.
+const ARTIFACT_HEAD_FIELDS = Object.freeze([
+  'id',
+  'intent_id',
+  'artifact_logical_key',
+  'section_index',
+  'unit_slug',
+  'created_by_stage_instance_id',
+  'artifact_type',
+  'collaborator',
+  'created_at',
+  'updated_at',
+  'edited_at',
+  'archived_at',
+  'superseded_at',
+]);
+
+// Full rows, as getIntentGraph returns them, of the current heads named `artifactId`.
+export const readCurrentArtifactHeads = async (g, intentId, artifactId) => {
+  const entries = await g
+    .V()
+    .has('Intent', 'id', intentId)
+    .out('CONTAINS')
+    .hasLabel('Artifact')
+    .has('intent_id', intentId)
+    .project('vertexId', 'props')
+    .by(T.id)
+    .by(__.valueMap(...ARTIFACT_HEAD_FIELDS))
+    .toList();
+  const vertexIds = new Map();
+  const rows = entries.map((entry) => {
+    const row = flattenVertexMap(entry.get('props'));
+    vertexIds.set(row, entry.get('vertexId'));
+    return row;
+  });
+  const heads = selectCurrentArtifactHeads(rows, intentId).filter((row) => row.id === artifactId);
+  const full = [];
+  for (const head of heads) {
+    const [props] = await g.V(vertexIds.get(head)).valueMap(true).toList();
+    const row = props && flattenVertexMap(props);
+    // Superseded between the two reads (a concurrent rewind or archive).
+    if (row && !row.superseded_at) full.push(row);
+  }
+  return full;
+};
+
+// Bodies of the given Artifact vertices, keyed by vertex id (null when unset).
+export const readArtifactContents = async (g, vertexIds) => {
+  if (vertexIds.length === 0) return new Map();
+  const rows = await g
+    .V(...vertexIds)
+    .project('vertexId', 'content')
+    .by(T.id)
+    .by(__.values('content').fold())
+    .toList();
+  return new Map(rows.map((row) => [row.get('vertexId'), row.get('content')[0] ?? null]));
 };
 
 export const legacyVersionId = (row) =>
@@ -323,9 +389,27 @@ const ensureCheckpointVersion = async ({ g, intentId, canonical, logicalKey, che
 export const snapshotCurrentArtifactHeads = async ({
   g,
   intentId,
+  artifactIds = null,
+  logicalKeys = null,
   clock = () => new Date().toISOString(),
 }) => {
-  const heads = selectCurrentArtifactHeads(await readIntentArtifactEntries(g, intentId), intentId);
+  let heads = selectCurrentArtifactHeads(
+    await readIntentArtifactEntries(g, intentId, { withContent: !artifactIds }),
+    intentId,
+  ).filter(
+    (head) =>
+      (!artifactIds || artifactIds.includes(head.id)) &&
+      (!logicalKeys || logicalKeys.includes(artifactLogicalKeyFromRow(head, intentId))),
+  );
+  if (artifactIds) {
+    const hydrated = [];
+    for (const head of heads) {
+      const row = await g.V(head.vertexId).valueMap(true).next();
+      if (!row.done) hydrated.push(flattenVertexMap(row.value));
+    }
+    // A rewind may have superseded a head since metadata selection.
+    heads = hydrated.filter((head) => !head.superseded_at);
+  }
   const checkpointedAt = clock();
   const refs = [];
   for (const canonical of heads.toSorted((a, b) =>
@@ -534,6 +618,7 @@ export const archiveArtifactsForStages = async ({
       await g
         .V(row.vertexId)
         .out('HAS_SECTION', 'HAS_ITEM')
+        .has('intent_id', intentId)
         .property(cardinality.single, 'superseded_at', archivedAt)
         .toList();
     }

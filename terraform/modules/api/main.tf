@@ -40,6 +40,10 @@ resource "aws_api_gateway_deployment" "main" {
     aws_api_gateway_integration.members_get,
     aws_api_gateway_integration.members_post,
     aws_api_gateway_integration.member_put,
+    aws_api_gateway_integration.business_roles,
+    module.cors_business_roles,
+    aws_api_gateway_integration.access_requests,
+    module.cors_access_requests,
     aws_api_gateway_integration.member_delete,
     aws_api_gateway_integration.repos_get,
     aws_api_gateway_integration.repos_post,
@@ -66,7 +70,11 @@ resource "aws_api_gateway_deployment" "main" {
     aws_api_gateway_integration.discussion_routes,
     aws_api_gateway_integration.cognito_users_get,
     aws_api_gateway_integration.admin_users_get,
+    aws_api_gateway_integration.admin_users_delete,
+    aws_api_gateway_integration.admin_users_spaces_get,
     aws_api_gateway_integration.admin_users_platform_admin_put,
+    aws_api_gateway_integration.admin_sso_mappings_get,
+    aws_api_gateway_integration.admin_sso_mappings_provider_put,
     aws_api_gateway_integration.trackers_root_get,
     aws_api_gateway_integration.trackers_auth_provider_get,
     aws_api_gateway_integration.trackers_callback_provider_get,
@@ -132,7 +140,11 @@ resource "aws_api_gateway_deployment" "main" {
     module.cors_discussions_search,
     module.cors_cognito_users,
     module.cors_admin_users,
+    module.cors_admin_users_delete,
+    module.cors_admin_users_spaces,
     module.cors_admin_users_platform_admin,
+    module.cors_admin_sso_mappings,
+    module.cors_admin_sso_mappings_provider,
     module.cors_github_auth,
     module.cors_github_callback,
     module.cors_github_repos,
@@ -186,6 +198,11 @@ resource "aws_api_gateway_deployment" "main" {
     aws_api_gateway_integration.block_item_get,
     aws_api_gateway_integration.block_item_put,
     aws_api_gateway_integration.block_item_script_get,
+    aws_api_gateway_integration.azure_devops_callback,
+    aws_api_gateway_integration.azure_devops_callback_post,
+    aws_api_gateway_integration.azure_devops_personal,
+    module.cors_azure_devops_callback,
+    module.cors_azure_devops_personal,
     aws_api_gateway_integration.bitbucket_auth_get,
     aws_api_gateway_integration.bitbucket_callback_get,
     aws_api_gateway_integration.bitbucket_repos_get,
@@ -245,10 +262,12 @@ resource "aws_api_gateway_deployment" "main" {
     module.cors_intent_discussion_messages,
     module.cors_intent_discussion_read,
     module.cors_intent_discussion_assist,
+    module.cors_discussion_attachments,
     module.cors_intent_discussions,
     module.cors_intent_discussions_search,
     module.cors_intent_gate_answer,
     module.cors_intent_gate_revise,
+    module.cors_intent_artifacts,
     module.cors_intent_artifact_impact,
     module.cors_intent_artifact_content,
     module.cors_intent_artifact_verify,
@@ -319,13 +338,31 @@ resource "aws_api_gateway_deployment" "main" {
       aws_api_gateway_resource.admin_tracker_migration_status.id,
       aws_api_gateway_resource.admin_users.id,
       aws_api_gateway_resource.admin_users_username.id,
+      aws_api_gateway_resource.admin_users_spaces.id,
+      aws_api_gateway_method.admin_users_spaces_get.id,
+      aws_api_gateway_integration.admin_users_spaces_get.id,
       aws_api_gateway_resource.admin_users_platform_admin.id,
       aws_api_gateway_method.admin_users_get.id,
+      aws_api_gateway_method.admin_users_delete.id,
+      aws_api_gateway_integration.admin_users_delete.id,
       aws_api_gateway_method.admin_users_platform_admin_put.id,
       aws_api_gateway_integration.admin_users_get.id,
       aws_api_gateway_integration.admin_users_platform_admin_put.id,
+      aws_api_gateway_resource.admin_sso_mappings.id,
+      aws_api_gateway_resource.admin_sso_mappings_provider.id,
+      aws_api_gateway_method.admin_sso_mappings_get.id,
+      aws_api_gateway_method.admin_sso_mappings_provider_put.id,
+      aws_api_gateway_integration.admin_sso_mappings_get.id,
+      aws_api_gateway_integration.admin_sso_mappings_provider_put.id,
+      aws_api_gateway_resource.member_excluded_roles.id,
       aws_api_gateway_resource.members.id,
       aws_api_gateway_resource.member.id,
+      jsonencode({ for k, v in aws_api_gateway_method.business_roles : k => v.id }),
+      jsonencode({ for k, v in aws_api_gateway_integration.business_roles : k => v.id }),
+      aws_api_gateway_resource.access_requests.id,
+      aws_api_gateway_resource.access_request.id,
+      jsonencode({ for k, v in aws_api_gateway_method.access_requests : k => v.id }),
+      jsonencode({ for k, v in aws_api_gateway_integration.access_requests : k => v.id }),
       aws_api_gateway_resource.repos.id,
       aws_api_gateway_resource.source_control.id,
       aws_api_gateway_resource.source_control_branches.id,
@@ -485,6 +522,7 @@ resource "aws_api_gateway_deployment" "main" {
       aws_api_gateway_resource.intent_discussion_message_redact.id,
       aws_api_gateway_resource.intent_discussion_read.id,
       aws_api_gateway_resource.intent_discussion_assist.id,
+      values(local.discussion_attachment_resources),
       aws_api_gateway_resource.cognito_users.id,
       aws_api_gateway_resource.trackers_root.id,
       aws_api_gateway_resource.trackers_auth_provider.id,
@@ -531,9 +569,13 @@ resource "aws_api_gateway_deployment" "main" {
       aws_api_gateway_method.user_agent_credentials_put.id,
       aws_api_gateway_integration.user_agent_credentials_get.id,
       aws_api_gateway_integration.user_agent_credentials_put.id,
-      # Bitbucket OAuth + repo routes — hashing the resource ids forces a stage
-      # redeploy when the Bitbucket routes are first introduced (otherwise the
-      # methods exist but the live stage never serves them → 403 on preflight).
+      aws_api_gateway_resource.azure_devops.id,
+      aws_api_gateway_resource.azure_devops.parent_id,
+      aws_api_gateway_resource.azure_devops_callback.id,
+      aws_api_gateway_resource.azure_devops_personal.id,
+      aws_api_gateway_method.azure_devops_callback.authorization,
+      aws_api_gateway_integration.azure_devops_callback_post.id,
+      aws_api_gateway_method.azure_devops_personal.authorization,
       aws_api_gateway_resource.bitbucket.id,
       aws_api_gateway_resource.bitbucket_auth.id,
       aws_api_gateway_resource.bitbucket_callback.id,
@@ -543,8 +585,6 @@ resource "aws_api_gateway_deployment" "main" {
       aws_api_gateway_resource.bitbucket_repos_owner_repo.id,
       aws_api_gateway_resource.bitbucket_repos_pulls_comments.id,
       aws_api_gateway_method.bitbucket_callback_get.authorization,
-      # CodeCommit routes — same rationale: new resources must force a stage
-      # redeploy or the live stage 403s their preflight.
       aws_api_gateway_resource.codecommit.id,
       aws_api_gateway_resource.codecommit_status.id,
       aws_api_gateway_resource.codecommit_admin.id,
@@ -557,6 +597,31 @@ resource "aws_api_gateway_deployment" "main" {
       aws_api_gateway_method.codecommit_repos_get.http_method,
     ]))
   }
+}
+
+locals {
+  # The identity fields are pseudonymous: `sub` is the Cognito user ID and
+  # `clientId` is set only for access tokens. Never add email, username, or
+  # token values here.
+  access_log_identity = var.access_log_identity == null ? var.environment == "prod" : var.access_log_identity
+  api_access_log_format = merge(
+    {
+      requestId      = "$context.requestId"
+      ip             = "$context.identity.sourceIp"
+      caller         = "$context.identity.caller"
+      user           = "$context.identity.user"
+      requestTime    = "$context.requestTime"
+      httpMethod     = "$context.httpMethod"
+      resourcePath   = "$context.resourcePath"
+      status         = "$context.status"
+      protocol       = "$context.protocol"
+      responseLength = "$context.responseLength"
+    },
+    local.access_log_identity ? {
+      sub      = "$context.authorizer.claims.sub"
+      clientId = "$context.authorizer.claims.client_id"
+    } : {},
+  )
 }
 
 # CloudWatch Log Group for REST API access logs
@@ -576,18 +641,7 @@ resource "aws_api_gateway_stage" "main" {
 
   access_log_settings {
     destination_arn = aws_cloudwatch_log_group.api_access_logs.arn
-    format = jsonencode({
-      requestId      = "$context.requestId"
-      ip             = "$context.identity.sourceIp"
-      caller         = "$context.identity.caller"
-      user           = "$context.identity.user"
-      requestTime    = "$context.requestTime"
-      httpMethod     = "$context.httpMethod"
-      resourcePath   = "$context.resourcePath"
-      status         = "$context.status"
-      protocol       = "$context.protocol"
-      responseLength = "$context.responseLength"
-    })
+    format          = jsonencode(local.api_access_log_format)
   }
 }
 

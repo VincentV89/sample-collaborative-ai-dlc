@@ -17,10 +17,11 @@ locals {
   })
 
   shared_dir = "${path.module}/../../../../lambda/shared"
-  shared_sources_hash = sha256(join("", [
+  # Also fold in the root lockfile: the bundles embed the resolved dependencies.
+  shared_sources_hash = sha256(join("", concat([
     for f in sort(fileset(local.shared_dir, "**/*.{js,mjs,cjs,json}")) :
     filesha256("${local.shared_dir}/${f}")
-  ]))
+  ], [filesha256("${path.module}/../../../../package-lock.json")])))
 
   managed_runtime_arn                     = "arn:${local.partition}:bedrock-agentcore:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:runtime/*"
   managed_workload_identity_directory_arn = "arn:${local.partition}:bedrock-agentcore:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:workload-identity-directory/default"
@@ -76,6 +77,40 @@ resource "aws_s3_bucket_versioning" "build_context" {
   versioning_configuration {
     status = "Enabled"
   }
+}
+
+resource "aws_s3_bucket_logging" "build_context" {
+  bucket        = aws_s3_bucket.build_context.id
+  target_bucket = var.access_logs_bucket_name
+  target_prefix = "s3/environment-builds/"
+}
+
+# Versioning keeps every overwritten or deleted object. Expire the older
+# versions, the delete markers left without versions, and abandoned multipart
+# uploads; current objects are not affected.
+resource "aws_s3_bucket_lifecycle_configuration" "build_context" {
+  bucket = aws_s3_bucket.build_context.id
+
+  rule {
+    id     = "expire_noncurrent_versions"
+    status = "Enabled"
+
+    filter {}
+
+    noncurrent_version_expiration {
+      noncurrent_days = var.noncurrent_version_expiration_days
+    }
+
+    expiration {
+      expired_object_delete_marker = true
+    }
+
+    abort_incomplete_multipart_upload {
+      days_after_initiation = var.abort_incomplete_multipart_upload_days
+    }
+  }
+
+  depends_on = [aws_s3_bucket_versioning.build_context]
 }
 
 resource "aws_s3_bucket_public_access_block" "build_context" {
@@ -361,6 +396,25 @@ resource "aws_iam_role_policy" "control" {
         Action   = ["codebuild:StartBuild"]
         Resource = aws_codebuild_project.managed_environments.arn
       },
+      {
+        # The Standard revision reuses the core image; its image check is
+        # that image's ECR scan.
+        Effect   = "Allow"
+        Action   = ["ecr:DescribeImageScanFindings"]
+        Resource = var.core_repository_arn
+      },
+      {
+        # In accounts with ECR enhanced scanning, DescribeImageScanFindings is
+        # served by Amazon Inspector and the caller also needs inspector2 read
+        # access. Inspector2 does not support resource-level scoping for these
+        # list actions.
+        Effect = "Allow"
+        Action = [
+          "inspector2:ListCoverage",
+          "inspector2:ListFindings",
+        ]
+        Resource = "*"
+      },
     ]
   })
 }
@@ -393,6 +447,8 @@ module "control_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 
   environment_variables = merge({
+    POWERTOOLS_SDK_UA_APP_ID_DISABLED = "true"
+
     AWS_SDK_UA_APP_ID               = var.aws_sdk_ua_app_id
     POWERTOOLS_SERVICE_NAME         = var.powertools_service_name
     POWERTOOLS_LOG_LEVEL            = var.powertools_log_level
@@ -457,6 +513,9 @@ resource "aws_iam_role" "instances_operator" {
       Effect    = "Allow"
       Action    = "sts:AssumeRole"
       Principal = { Service = "bedrock-agentcore.${local.dns_suffix}" }
+      Condition = {
+        StringEquals = { "aws:SourceAccount" = data.aws_caller_identity.current.account_id }
+      }
     }]
   })
   tags = var.tags
@@ -574,6 +633,18 @@ resource "aws_iam_role_policy" "status" {
         ]
       },
       {
+        # Qualification runs the image's CLIs under the platform sandbox policy,
+        # so the poller reads that one item and nothing else of the table.
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem"]
+        Resource = var.process_table_arn
+        Condition = {
+          "ForAllValues:StringEquals" = {
+            "dynamodb:LeadingKeys" = ["SETTINGS#SANDBOX"]
+          }
+        }
+      },
+      {
         Effect = "Allow"
         Action = [
           "ecr:DescribeImages",
@@ -662,10 +733,13 @@ module "status_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 
   environment_variables = merge({
+    POWERTOOLS_SDK_UA_APP_ID_DISABLED = "true"
+
     AWS_SDK_UA_APP_ID               = var.aws_sdk_ua_app_id
     POWERTOOLS_SERVICE_NAME         = var.powertools_service_name
     POWERTOOLS_LOG_LEVEL            = var.powertools_log_level
     ENVIRONMENT_REGISTRY_TABLE      = var.registry_table_name
+    V2_PROCESS_TABLE                = var.process_table_name
     ENVIRONMENT_ECR_REPOSITORY_NAME = var.environment_repository_name
     ENVIRONMENT_ECR_REPOSITORY_URI  = var.environment_repository_url
     MANAGED_RUNTIME_ROLE_ARN        = var.runtime_role_arn
@@ -970,6 +1044,8 @@ module "tool_control_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 
   environment_variables = {
+    POWERTOOLS_SDK_UA_APP_ID_DISABLED = "true"
+
     AWS_SDK_UA_APP_ID             = var.aws_sdk_ua_app_id
     POWERTOOLS_SERVICE_NAME       = var.powertools_service_name
     POWERTOOLS_LOG_LEVEL          = var.powertools_log_level
@@ -1118,6 +1194,8 @@ module "tool_status_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 
   environment_variables = {
+    POWERTOOLS_SDK_UA_APP_ID_DISABLED = "true"
+
     AWS_SDK_UA_APP_ID          = var.aws_sdk_ua_app_id
     POWERTOOLS_SERVICE_NAME    = var.powertools_service_name
     POWERTOOLS_LOG_LEVEL       = var.powertools_log_level

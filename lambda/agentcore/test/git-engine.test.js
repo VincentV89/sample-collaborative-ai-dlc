@@ -15,7 +15,9 @@ import {
   aheadFiles,
   pushBranch,
   remoteBranchExists,
+  remoteHasBranches,
   commitAndPushAll,
+  discardUnpushedCommits,
   gitResultForCommitRefs,
   seedInitialCommit,
   parsePorcelainZ,
@@ -33,7 +35,8 @@ vi.setConfig({ testTimeout: 30_000 });
 
 let root; // scratch dir per test: <root>/remote.git (bare), <root>/work (clone)
 
-const git = (args, cwd) => runGit(args, { cwd });
+// Fixture history does not need signatures from the developer's local GPG setup.
+const git = (args, cwd) => runGit(['-c', 'commit.gpgsign=false', ...args], { cwd });
 
 const initRemoteAndClone = async ({ withInitialCommit = true } = {}) => {
   const remote = path.join(root, 'remote.git');
@@ -271,6 +274,40 @@ describe('Git provenance reaches exact sensors and traceability', () => {
     },
   );
 
+  it('declares the stage attempt on the committer lookup and the push', async () => {
+    const { work } = await initRemoteAndClone();
+    await writeFile(path.join(work, 'parked.ts'), 'export const parked = true;\n');
+    const withGitCredential = vi.fn((_context, operation) => operation({ env: {} }));
+    const resolveGitCommitter = vi.fn(async () => null);
+    const result = await commitAndPushAll({
+      repos: ['acme/api'],
+      workspaceDir: work,
+      branch: 'main',
+      gitProvider: 'github',
+      projectId: 'p',
+      executionId: 'e',
+      stageCallbackId: 'cb-1',
+      message: 'park exit',
+      withGitCredential,
+      resolveGitCommitter,
+    });
+    expect(result.results[0]).toMatchObject({ committed: true, pushed: true });
+    const attempt = {
+      executionId: 'e',
+      projectId: 'p',
+      provider: 'github',
+      repository: 'acme/api',
+      stageCallbackId: 'cb-1',
+    };
+    expect(resolveGitCommitter).toHaveBeenCalledWith(attempt);
+    // The push also carries the checkout directory and clean remote URL its
+    // isolated Git directory needs; the attempt rides along with them.
+    expect(withGitCredential).toHaveBeenCalledWith(
+      expect.objectContaining({ ...attempt, requiredAccess: 'write' }),
+      expect.any(Function),
+    );
+  });
+
   it.each([
     [1, false],
     [42, false],
@@ -402,6 +439,10 @@ describe('commitAll', () => {
         }
         if (command === 'rev-parse HEAD') {
           return { exitCode: 0, stdout: `${'a'.repeat(40)}\n`, stderr: '' };
+        }
+        // A full checkout: Git reports an unset key with exit 1.
+        if (command === 'config --bool core.sparseCheckout') {
+          return { exitCode: 1, stdout: '', stderr: '' };
         }
         return { exitCode: 0, stdout: '', stderr: '' };
       });
@@ -604,6 +645,7 @@ describe('seedInitialCommit', () => {
       dir: work,
       branch: 'aidlc/i1',
       baseBranch: 'main',
+      remoteIsEmpty: async () => ({ empty: true }),
     });
     expect(res.seeded).toBe(true);
     expect(res.sha).toMatch(/^[0-9a-f]{40}$/);
@@ -635,7 +677,11 @@ describe('seedInitialCommit', () => {
 
   it('defaults the base branch to main when none is provided', async () => {
     const { work } = await initRemoteAndClone({ withInitialCommit: false });
-    const res = await seedInitialCommit({ dir: work, branch: 'aidlc/i1' });
+    const res = await seedInitialCommit({
+      dir: work,
+      branch: 'aidlc/i1',
+      remoteIsEmpty: async () => ({ empty: true }),
+    });
     expect(res.seeded).toBe(true);
     expect(res.baseBranch).toBe('main');
     expect((await git(['rev-parse', '--verify', 'main'], work)).exitCode).toBe(0);
@@ -645,6 +691,65 @@ describe('seedInitialCommit', () => {
     const { work } = await initRemoteAndClone({ withInitialCommit: true });
     const res = await seedInitialCommit({ dir: work, branch: 'aidlc/i1', baseBranch: 'main' });
     expect(res).toEqual({ seeded: false, reason: 'not_empty' });
+  });
+
+  it('does not ask the remote when HEAD already exists', async () => {
+    const { work } = await initRemoteAndClone({ withInitialCommit: true });
+    let asked = false;
+    const res = await seedInitialCommit({
+      dir: work,
+      branch: 'aidlc/i1',
+      baseBranch: 'main',
+      remoteIsEmpty: async () => {
+        asked = true;
+        return { empty: true };
+      },
+    });
+    expect(res).toEqual({ seeded: false, reason: 'not_empty' });
+    expect(asked).toBe(false);
+  });
+
+  it('refuses to seed an unborn HEAD when the remote has a branch', async () => {
+    const { work } = await initRemoteAndClone({ withInitialCommit: false });
+    const res = await seedInitialCommit({
+      dir: work,
+      branch: 'aidlc/i1',
+      baseBranch: 'main',
+      remoteIsEmpty: async () => ({ empty: false }),
+    });
+    expect(res).toEqual({ seeded: false, reason: 'remote_not_empty' });
+    // No commit was created on the base branch.
+    expect((await git(['rev-parse', '--verify', 'HEAD'], work)).exitCode).not.toBe(0);
+  });
+
+  it('refuses to seed when the remote cannot be asked', async () => {
+    const { work } = await initRemoteAndClone({ withInitialCommit: false });
+    const res = await seedInitialCommit({
+      dir: work,
+      branch: 'aidlc/i1',
+      baseBranch: 'main',
+      remoteIsEmpty: async () => ({ empty: null, detail: 'ls-remote failed' }),
+    });
+    expect(res).toEqual({ seeded: false, reason: 'remote_unknown', detail: 'ls-remote failed' });
+    expect((await git(['rev-parse', '--verify', 'HEAD'], work)).exitCode).not.toBe(0);
+  });
+
+  it('refuses to seed by default when the caller cannot prove the remote is empty', async () => {
+    const { work } = await initRemoteAndClone({ withInitialCommit: false });
+    const res = await seedInitialCommit({ dir: work, branch: 'aidlc/i1', baseBranch: 'main' });
+    expect(res).toEqual({ seeded: false, reason: 'remote_unknown' });
+    expect((await git(['rev-parse', '--verify', 'HEAD'], work)).exitCode).not.toBe(0);
+  });
+
+  it('seeds when the remote has no branch', async () => {
+    const { work } = await initRemoteAndClone({ withInitialCommit: false });
+    const res = await seedInitialCommit({
+      dir: work,
+      branch: 'aidlc/i1',
+      baseBranch: 'main',
+      remoteIsEmpty: async () => ({ empty: true }),
+    });
+    expect(res.seeded).toBe(true);
   });
 });
 
@@ -658,7 +763,12 @@ describe('commitAll — retry / ENOSPC self-heal / dirty reporting', () => {
     const fn = async (args) => {
       const line = args.join(' ');
       calls.push(line);
-      for (const [match, resp] of script) {
+      // A full checkout unless a script says otherwise: Git reports the unset
+      // core.sparseCheckout key with exit 1.
+      for (const [match, resp] of [
+        ...script,
+        ['config --bool core.sparseCheckout', { exitCode: 1 }],
+      ]) {
         if (line.includes(match)) {
           const r = typeof resp === 'function' ? resp(args, calls) : resp;
           return { exitCode: 0, stdout: '', stderr: '', ...r };
@@ -860,6 +970,36 @@ describe('remoteBranchExists', () => {
       dir: work,
       repo: 'o/r',
       branch: 'main',
+      urls: { auth: path.join(root, 'does-not-exist.git'), clean: 'https://github.com/o/r.git' },
+    });
+    expect(res.exists).toBeNull();
+  });
+});
+
+describe('remoteHasBranches', () => {
+  it('is true when the remote has any branch, false when it has none', async () => {
+    const { work, remote } = await initRemoteAndClone();
+    const urls = { auth: remote, clean: 'https://github.com/o/r.git' };
+    expect(await remoteHasBranches({ dir: work, repo: 'o/r', urls })).toEqual({ exists: true });
+
+    const emptyRemote = path.join(root, 'empty.git');
+    const emptyWork = path.join(root, 'empty-work');
+    await git(['init', '--bare', '-b', 'main', emptyRemote], root);
+    await git(['clone', emptyRemote, emptyWork], root);
+    expect(
+      await remoteHasBranches({
+        dir: emptyWork,
+        repo: 'o/r',
+        urls: { auth: emptyRemote, clean: 'https://github.com/o/r.git' },
+      }),
+    ).toEqual({ exists: false });
+  });
+
+  it('returns exists:null when the remote is unreachable', async () => {
+    const { work } = await initRemoteAndClone();
+    const res = await remoteHasBranches({
+      dir: work,
+      repo: 'o/r',
       urls: { auth: path.join(root, 'does-not-exist.git'), clean: 'https://github.com/o/r.git' },
     });
     expect(res.exists).toBeNull();
@@ -1366,6 +1506,119 @@ describe('ensureLaneBranch', () => {
       await git(['ls-remote', remote, 'refs/heads/aidlc/i1--s1-unit-auth'], root)
     ).stdout.split(/\s/)[0];
     expect(remoteSha).toBe(localSha);
+  });
+
+  describe('restartFromIntent (a revision of an integrated unit)', () => {
+    const unitBranch = 'aidlc/i1--s1-unit-auth';
+    const remoteHead = async (remote, branch) =>
+      (await git(['ls-remote', remote, `refs/heads/${branch}`], root)).stdout.split(/\s/)[0];
+    // The unit branch's work lands on the intent branch as one new commit,
+    // as a squash merge does: the unit branch's own commits never reach it.
+    const squashUnitIntoIntent = async (remote) => {
+      await commitOnRemote(remote, 'aidlc/i1', 'intent.txt', 'intent work\n');
+      await commitOnRemote(remote, unitBranch, 'auth.txt', 'auth v1\n', 'unit work');
+      await commitOnRemote(remote, 'aidlc/i1', 'auth.txt', 'auth v1\n', 'squash: unit work');
+      await commitOnRemote(remote, 'aidlc/i1', 'other.txt', 'another unit\n');
+    };
+
+    it('replaces a unit branch a squash merge left off the intent branch', async () => {
+      const { remote, work } = await initRemoteAndClone();
+      await squashUnitIntoIntent(remote);
+      const intentSha = await remoteHead(remote, 'aidlc/i1');
+
+      const res = await ensureLaneBranch({
+        dir: work,
+        repo: 'o/r',
+        unitBranch,
+        intentBranch: 'aidlc/i1',
+        restartFromIntent: true,
+        urls: laneUrls(remote),
+        ...quiet,
+      });
+
+      expect(res).toEqual({ ready: true, created: false, sha: intentSha, restarted: true });
+      expect(await remoteHead(remote, unitBranch)).toBe(intentSha);
+      expect((await git(['rev-parse', 'HEAD'], work)).stdout.trim()).toBe(intentSha);
+      expect(await readFile(path.join(work, 'other.txt'), 'utf8')).toBe('another unit\n');
+    });
+
+    it('recreates a unit branch deleted on merge from the intent branch, not a stale local ref', async () => {
+      const { remote, work } = await initRemoteAndClone();
+      await squashUnitIntoIntent(remote);
+      await fetchOrigin({ dir: work, repo: 'o/r', urls: laneUrls(remote) });
+      await git(['checkout', '-B', unitBranch, `refs/remotes/origin/${unitBranch}`], work);
+      await git(['push', remote, '--delete', unitBranch], work);
+      const intentSha = await remoteHead(remote, 'aidlc/i1');
+
+      const res = await ensureLaneBranch({
+        dir: work,
+        repo: 'o/r',
+        unitBranch,
+        intentBranch: 'aidlc/i1',
+        restartFromIntent: true,
+        urls: laneUrls(remote),
+        ...quiet,
+      });
+
+      expect(res).toEqual({ ready: true, created: true, sha: intentSha, restarted: true });
+      expect(await remoteHead(remote, unitBranch)).toBe(intentSha);
+    });
+
+    it('resumes a unit branch the intent branch already contains (merge commit)', async () => {
+      const { remote, work } = await initRemoteAndClone();
+      await commitOnRemote(remote, 'aidlc/i1', 'intent.txt', 'intent work\n');
+      await commitOnRemote(remote, unitBranch, 'auth.txt', 'auth v1\n');
+      const unitSha = await remoteHead(remote, unitBranch);
+      // Merge the unit branch into the intent branch, as a merge commit does.
+      const peer = await mkdtemp(path.join(root, 'merge-'));
+      await git(['clone', remote, peer], root);
+      await git(['checkout', 'aidlc/i1'], peer);
+      await git(
+        ['-c', 'user.email=t@t', '-c', 'user.name=t', 'merge', '--no-ff', `origin/${unitBranch}`],
+        peer,
+      );
+      await git(['push', 'origin', 'aidlc/i1'], peer);
+
+      const res = await ensureLaneBranch({
+        dir: work,
+        repo: 'o/r',
+        unitBranch,
+        intentBranch: 'aidlc/i1',
+        restartFromIntent: true,
+        urls: laneUrls(remote),
+        ...quiet,
+      });
+
+      expect(res).toEqual({ ready: true, created: false, sha: unitSha });
+      expect(await remoteHead(remote, unitBranch)).toBe(unitSha);
+    });
+
+    it('refuses to replace a unit branch that moved after the fetch', async () => {
+      const { remote, work } = await initRemoteAndClone();
+      await squashUnitIntoIntent(remote);
+      // The lease names the head this call fetched; a push after it must win.
+      const racingGit = async (args, opts) => {
+        if (args[0] === 'push' && String(args[1]).startsWith('--force-with-lease')) {
+          await commitOnRemote(remote, unitBranch, 'late.txt', 'pushed meanwhile\n');
+        }
+        return runGit(args, opts);
+      };
+
+      const res = await ensureLaneBranch({
+        dir: work,
+        repo: 'o/r',
+        unitBranch,
+        intentBranch: 'aidlc/i1',
+        restartFromIntent: true,
+        urls: laneUrls(remote),
+        git: racingGit,
+        ...quiet,
+      });
+
+      expect(res).toMatchObject({ ready: false, reason: 'push_failed' });
+      const late = await git(['ls-tree', '--name-only', unitBranch], remote);
+      expect(late.stdout).toContain('late.txt');
+    });
   });
 
   it('fails with intent_branch_missing when the fork point does not exist remotely', async () => {
@@ -2273,7 +2526,7 @@ describe('shallow checkouts deepen on demand', () => {
       urls: laneUrls(remote),
     });
 
-    expect(res).toEqual({ conflicted: true, conflicts: ['shared.txt'] });
+    expect(res).toMatchObject({ conflicted: true, conflicts: ['shared.txt'] });
   });
 
   it('deepens to a stored commit that a shallow re-clone does not hold', async () => {
@@ -2572,5 +2825,121 @@ describe('shallow checkouts deepen on demand', () => {
     expect(fetches).toEqual(['origin --prune']);
     expect(await isShallowRepository({ dir: lane })).toBe(true);
     expect(res.conflicted).toBe(false);
+  });
+});
+
+describe('discardUnpushedCommits', () => {
+  // A remote that rejects any push whose history adds a line with SECRET, as
+  // push protection does. Every other git call is real.
+  const rejectingGit = (args, opts) => {
+    if (args[0] === 'push') {
+      return runGit(['log', '-p', '--format=', 'refs/remotes/origin/main..HEAD'], opts).then(
+        (log) =>
+          /^\+.*SECRET/m.test(log.stdout)
+            ? {
+                exitCode: 1,
+                stdout: '',
+                stderr: [
+                  'remote: PUSH BLOCKED: secrets detected',
+                  'remote: -- creds.txt:1 | token',
+                  ...Array.from({ length: 40 }, () => 'remote: ' + '-'.repeat(40)),
+                  ' ! [remote rejected] HEAD -> main (pre-receive hook declined)',
+                ].join('\n'),
+              }
+            : runGit(args, opts),
+      );
+    }
+    return runGit(args, opts);
+  };
+  const stageExit = (work, remote) =>
+    commitAndPushAll({
+      repos: ['o/r'],
+      workspaceDir: work,
+      branch: 'main',
+      executionId: 'e1',
+      message: 'aidlc(cg): e1',
+      urlsFor: () => laneUrls(remote),
+      git: rejectingGit,
+      ...quiet,
+    });
+
+  it('undoes rejected commits so the fixed tree pushes without them', async () => {
+    const { remote, work } = await initRemoteAndClone();
+    await writeFile(path.join(work, 'creds.txt'), 'SECRET=abc\n');
+    await writeFile(path.join(work, 'app.js'), 'run()\n');
+    const rejected = await stageExit(work, remote);
+    const [result] = rejected.results;
+    expect(result).toMatchObject({ committed: true, pushed: false, reason: 'push_failed' });
+    // The findings come before the trailer, so only `output` keeps them.
+    expect(result.output).toContain('creds.txt:1');
+    expect(result.detail).not.toContain('creds.txt:1');
+
+    const discard = await discardUnpushedCommits({
+      repos: ['o/r'],
+      workspaceDir: work,
+      branch: 'main',
+      executionId: 'e1',
+      urlsFor: () => laneUrls(remote),
+    });
+    expect(discard.results).toEqual([{ repo: 'o/r', discarded: true, shas: [result.sha] }]);
+    // The changes survive, uncommitted.
+    expect(await readFile(path.join(work, 'app.js'), 'utf8')).toBe('run()\n');
+    const head = await git(['rev-parse', 'HEAD'], work);
+    const remoteHead = await git(['rev-parse', 'refs/remotes/origin/main'], work);
+    expect(head.stdout).toBe(remoteHead.stdout);
+
+    await writeFile(path.join(work, 'creds.txt'), 'TOKEN_FROM_ENV\n');
+    const fixed = await stageExit(work, remote);
+    expect(fixed.ok).toBe(true);
+    const history = await git(['log', '-p', 'main'], remote);
+    expect(history.stdout).not.toContain('SECRET');
+    expect(history.stdout).toContain('run()');
+  });
+
+  it('reports nothing to undo on a branch level with its remote', async () => {
+    const { remote, work } = await initRemoteAndClone();
+    const discard = await discardUnpushedCommits({
+      repos: ['o/r'],
+      workspaceDir: work,
+      branch: 'main',
+      urlsFor: () => laneUrls(remote),
+    });
+    expect(discard.results).toEqual([{ repo: 'o/r', discarded: 'none' }]);
+  });
+
+  it('refuses to reset onto a remote branch that has diverged', async () => {
+    const { remote, work } = await initRemoteAndClone();
+    await writeFile(path.join(work, 'local.txt'), 'local\n');
+    await commitAll({ dir: work, message: 'local' });
+    await commitOnRemote(remote, 'main', 'peer.txt', 'peer\n');
+    const discard = await discardUnpushedCommits({
+      repos: ['o/r'],
+      workspaceDir: work,
+      branch: 'main',
+      urlsFor: () => laneUrls(remote),
+    });
+    expect(discard.results).toEqual([
+      { repo: 'o/r', discarded: false, reason: 'diverged', detail: 'main' },
+    ]);
+    const log = await git(['log', '--format=%s', '-1'], work);
+    expect(log.stdout.trim()).toBe('local');
+  });
+
+  it('reports a missing remote branch and a failed fetch as values', async () => {
+    const { remote, work } = await initRemoteAndClone();
+    const missing = await discardUnpushedCommits({
+      repos: ['o/r'],
+      workspaceDir: work,
+      branch: 'nope',
+      urlsFor: () => laneUrls(remote),
+    });
+    expect(missing.results[0]).toMatchObject({ discarded: false, reason: 'remote_branch_missing' });
+    const unreachable = await discardUnpushedCommits({
+      repos: ['o/r'],
+      workspaceDir: work,
+      branch: 'main',
+      urlsFor: () => ({ auth: path.join(root, 'nope.git'), clean: 'https://github.com/o/r.git' }),
+    });
+    expect(unreachable.results[0]).toMatchObject({ discarded: false, reason: 'fetch_failed' });
   });
 });

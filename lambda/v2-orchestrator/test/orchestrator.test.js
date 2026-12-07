@@ -3,6 +3,31 @@ import { StepError } from '@aws/durable-execution-sdk-js';
 import { __durableHandler } from './fixtures/completion-handler.js';
 import { promoteUnits } from '../../agentcore/commands/promote-units.js';
 import dependentSkeletonPlan from './fixtures/dependent-skeleton-plan.json';
+import { GATEWAY_GRANT_RETIREMENT_RETRY } from '../index.js';
+
+// Retirement steps carry a retry strategy; this fake ctx.step honours it
+// (without the delays) the way the durable SDK does: re-run the body until it
+// succeeds or the strategy stops, then throw.
+const retryingStep = (ctxArg, attempts = []) => {
+  const step = ctxArg.step;
+  return async (name, fn, options) => {
+    if (!options?.retryStrategy) return step(name, fn);
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await fn();
+      } catch (error) {
+        const decision = options.retryStrategy(error, attempt);
+        attempts.push({ name, attempt, decision });
+        if (!decision.shouldRetry) throw error;
+      }
+    }
+  };
+};
+const GATEWAY_GRANT_RETIREMENT_RETRY_ATTEMPTS = (() => {
+  let attempt = 1;
+  while (GATEWAY_GRANT_RETIREMENT_RETRY(new Error('x'), attempt).shouldRetry) attempt += 1;
+  return attempt;
+})();
 
 // The orchestrator's control flow is driven through an injected `deps` bag and a
 // fake DurableContext — no real AWS/Neptune. This isolates the sequencing logic
@@ -156,6 +181,7 @@ beforeEach(() => {
   deps = {
     store: {
       getExecution: vi.fn(async () => META),
+      getApprovalGuidanceRecords: vi.fn(async () => ({ stages: [], humanTasks: [] })),
       updateExecution: vi.fn(async () => ({})),
       createHumanTask: vi.fn(async (args) => ({ ...args, status: 'pending' })),
       setGateCallbackId: vi.fn(async () => ({})),
@@ -187,9 +213,150 @@ beforeEach(() => {
 const stageStarts = () => invokes.filter((p) => p.command === 'run-stage-start');
 
 describe('orchestrator durable handler', () => {
+  it.each([true, false, undefined])(
+    'records gate attachment support from the initialized runtime (%s)',
+    async (gateAttachments) => {
+      deps.invokeRuntime = makeRuntime(ctx, (payload) =>
+        payload.command === 'init-ws-start'
+          ? { ok: true, ...(gateAttachments !== undefined ? { gateAttachments } : {}) }
+          : { ok: true, state: 'SUCCEEDED' },
+      );
+      const steps = [];
+      const step = ctx.step;
+      ctx.step = async (name, fn, options) => {
+        steps.push(name);
+        return step(name, fn, options);
+      };
+      expect(
+        (await __durableHandler({ action: 'start', intentId: 'i1', executionId: 'i1' }, ctx, deps))
+          .ok,
+      ).toBe(true);
+      const claim = deps.store.updateExecution.mock.calls.find(
+        ([value]) => value.orchestratorRunId,
+      )[0];
+      const running = deps.store.updateExecution.mock.calls.find(
+        ([value]) => value.status === 'RUNNING',
+      )[0];
+      expect(running).toMatchObject({
+        ifOrchestratorRunId: claim.orchestratorRunId,
+        gateAttachmentsRunId: gateAttachments === true ? claim.orchestratorRunId : null,
+      });
+      expect(steps.filter((name) => name.includes('attachment'))).toEqual([]);
+    },
+  );
+  it('dispatches approval guidance inside the existing run steps', async () => {
+    deps.store.getApprovalGuidanceRecords = vi.fn(async () => ({
+      stages: [{ stageInstanceId: 'prior', stageId: 'design', startedAt: '2026-12-01T10:00:00Z' }],
+      humanTasks: [
+        {
+          humanTaskId: 'review',
+          stageInstanceId: 'prior',
+          kind: 'validation',
+          status: 'approved',
+          createdAt: '2026-12-01T11:00:00Z',
+          answeredAt: '2026-12-01T12:00:00Z',
+          answeredByName: 'Ada',
+          answer: { feedback: 'Use the approved API' },
+        },
+      ],
+    }));
+    const steps = [];
+    const runStep = ctx.step;
+    ctx.step = async (name, fn, options) => {
+      steps.push(name);
+      return runStep(name, fn, options);
+    };
+    expect(
+      (await __durableHandler({ action: 'start', intentId: 'i1', executionId: 'i1' }, ctx, deps))
+        .ok,
+    ).toBe(true);
+    expect(stageStarts()).toHaveLength(2);
+    for (const start of stageStarts())
+      expect(start.approvalGuidance).toEqual([
+        expect.objectContaining({ feedback: 'Use the approved API', approvedBy: 'Ada' }),
+      ]);
+    expect(steps.filter((name) => name.startsWith('run-'))).toEqual(['run-a', 'run-b']);
+    expect(steps.some((name) => name.includes('guidance'))).toBe(false);
+    expect(deps.store.getApprovalGuidanceRecords).toHaveBeenCalledWith('i1');
+  });
+  it('adds answer inputs to the resumed and subsequent stage dispatches without changing creation inputs', async () => {
+    const original = { attachmentId: 'original', s3VersionId: 'v0' };
+    const added = { attachmentId: 'answer', s3VersionId: 'v1', humanTaskId: 'h1' };
+    const meta = { ...META, attachments: [original], pendingHumanTaskId: null };
+    deps.store.getExecution.mockImplementation(async () => ({ ...meta }));
+    deps.store.getApprovalGuidanceRecords.mockResolvedValue({
+      stages: [{ stageInstanceId: 'a', startedAt: '2026-12-01T10:00:00Z' }],
+      humanTasks: [{ humanTaskId: 'h1', stageInstanceId: 'a', createdAt: '2026-12-01T10:10:00Z' }],
+    });
+    deps.invokeRuntime = makeRuntime(ctx, (_payload, n) => {
+      if (n === 1) return { ok: true };
+      if (n === 2) {
+        meta.answerAttachments = [added];
+        meta.pendingGateAttachments = [{ attachmentId: 'unsent' }];
+        meta.pendingHumanTaskId = 'h1';
+        return { ok: true, state: 'WAITING_FOR_HUMAN', humanTaskId: 'h1' };
+      }
+      return { ok: true, state: 'SUCCEEDED' };
+    });
+    const result = await __durableHandler(
+      { action: 'start', intentId: 'i1', executionId: 'i1' },
+      ctx,
+      deps,
+    );
+    expect(result.ok).toBe(true);
+    const starts = stageStarts();
+    expect(starts).toHaveLength(3);
+    expect(starts[0].attachments).toEqual([original]);
+    expect(starts[1]).toMatchObject({ resumeFrom: 'h1', attachments: [original, added] });
+    expect(starts[2].attachments).toEqual([original, added]);
+    expect(meta.attachments).toEqual([original]);
+  });
+
+  it.each([null, '2026-12-01T12:00:00Z'])(
+    'does not dispatch old question or review files after resetting their stage (%s)',
+    async (startedAt) => {
+      const original = { attachmentId: 'original', s3VersionId: 'original-version' };
+      const oldQuestion = { attachmentId: 'old-question', humanTaskId: 'question' };
+      const oldReview = { attachmentId: 'old-review', humanTaskId: 'review' };
+      const otherLane = { attachmentId: 'other-lane', humanTaskId: 'sibling-question' };
+      deps.store.getExecution.mockResolvedValue({
+        ...META,
+        attachments: [original],
+        answerAttachments: [oldQuestion, oldReview, otherLane],
+      });
+      deps.store.getApprovalGuidanceRecords.mockResolvedValue({
+        stages: [
+          { stageInstanceId: 'old', startedAt },
+          { stageInstanceId: 'sibling', startedAt: '2026-12-01T10:00:00Z' },
+        ],
+        humanTasks: [
+          { humanTaskId: 'question', stageInstanceId: 'old', createdAt: '2026-12-01T10:10:00Z' },
+          { humanTaskId: 'review', stageInstanceId: 'old', createdAt: '2026-12-01T10:20:00Z' },
+          {
+            humanTaskId: 'sibling-question',
+            stageInstanceId: 'sibling',
+            createdAt: '2026-12-01T10:10:00Z',
+          },
+        ],
+      });
+      await __durableHandler({ action: 'start', intentId: 'i1', executionId: 'i1' }, ctx, deps);
+      expect(stageStarts()).toHaveLength(2);
+      for (const payload of stageStarts())
+        expect(payload.attachments).toEqual([original, otherLane]);
+    },
+  );
+
   it('ignores non-start invocations', async () => {
     const res = await __durableHandler({ action: 'answer', intentId: 'i1' }, ctx, deps);
     expect(res).toEqual({ ok: false, reason: 'not_a_start' });
+  });
+
+  it('forwards immutable sparse selections to initialization and every stage', async () => {
+    const sparseCheckout = { 'owner/repo': ['services/api'] };
+    deps.store.getExecution.mockResolvedValue({ ...META, sparseCheckout });
+    await __durableHandler({ action: 'start', intentId: 'i1', executionId: 'i1' }, ctx, deps);
+    expect(invokes.length).toBeGreaterThan(1);
+    for (const payload of invokes) expect(payload.sparseCheckout).toEqual(sparseCheckout);
   });
 
   it('runs init-ws then every stage to SUCCEEDED', async () => {
@@ -244,13 +411,22 @@ describe('orchestrator durable handler', () => {
   });
 
   it('attaches a stage-scoped gateway grant only to MCP-launching commands', async () => {
+    deps.engineData = true;
     deps.issueGatewayGrant = vi.fn(async (scope) => `gw:${scope.mode}:${scope.stageId}`);
     await __durableHandler({ action: 'start', intentId: 'i1', executionId: 'i1' }, ctx, deps);
 
-    const initWs = invokes.find((p) => p.command === 'init-ws-start');
+    // init-ws reads/writes process data, so its dispatch carries an execution
+    // grant (no stage); only run-stage-start carries a stage grant for the MCP.
+    const initWs = invokes.find((p) => p.command === 'init-ws-start' && p.callbackId);
     expect(initWs).toBeDefined();
-    expect(initWs).not.toHaveProperty('gatewayGrant');
+    expect(initWs.gatewayGrant).toBe('gw:execution:undefined');
     expect(stageStarts().map((s) => s.gatewayGrant)).toEqual(['gw:stage:a', 'gw:stage:b']);
+    expect(deps.issueGatewayGrant).toHaveBeenCalledWith({
+      mode: 'execution',
+      projectId: 'p1',
+      intentId: 'i1',
+      executionId: 'i1',
+    });
     expect(deps.issueGatewayGrant).toHaveBeenCalledWith({
       mode: 'stage',
       projectId: 'p1',
@@ -274,6 +450,16 @@ describe('orchestrator durable handler', () => {
     expect(deps.issueGatewayGrant).toHaveBeenCalledWith(
       expect.objectContaining({ stageId: 'a', policyDigest: gatewayPolicyDigest(policy) }),
     );
+  });
+
+  it('signs only stage grants when the Gateway is on without engine data', async () => {
+    deps.issueGatewayGrant = vi.fn(async (scope) => `gw:${scope.mode}:${scope.stageId}`);
+    await __durableHandler({ action: 'start', intentId: 'i1', executionId: 'i1' }, ctx, deps);
+    const initWs = invokes.find((p) => p.command === 'init-ws-start' && p.callbackId);
+    expect(initWs).toBeDefined();
+    expect(initWs).not.toHaveProperty('gatewayGrant');
+    expect(stageStarts().map((s) => s.gatewayGrant)).toEqual(['gw:stage:a', 'gw:stage:b']);
+    for (const [scope] of deps.issueGatewayGrant.mock.calls) expect(scope.mode).toBe('stage');
   });
 
   it('sends no gateway grant when the deployment has not enabled the Gateway', async () => {
@@ -589,6 +775,24 @@ describe('orchestrator durable handler', () => {
   it('request-changes validation feedback re-runs the stage through resumeFrom', async () => {
     const step = vi.fn(async (_name, fn) => fn());
     ctx.step = step;
+    const attachment = {
+      attachmentId: 'review-file',
+      humanTaskId: 'eg-validation-si-a-0',
+      filename: 'round_number_paper.pdf',
+      s3VersionId: 'v1',
+    };
+    const meta = { ...META, attachments: [] };
+    deps.store.getExecution.mockImplementation(async () => ({ ...meta }));
+    deps.store.getApprovalGuidanceRecords.mockResolvedValue({
+      stages: [{ stageInstanceId: 'si-a', startedAt: '2026-12-01T10:00:00Z' }],
+      humanTasks: [
+        {
+          humanTaskId: 'eg-validation-si-a-0',
+          stageInstanceId: 'si-a',
+          createdAt: '2026-12-01T10:10:00Z',
+        },
+      ],
+    });
     deps.loadPlan.mockResolvedValue({
       valid: true,
       plan: {
@@ -605,10 +809,14 @@ describe('orchestrator durable handler', () => {
     deps.store.getHumanTask = vi
       .fn()
       .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({
-        humanTaskId: 'eg-validation-si-a-0',
-        status: 'rejected',
-        answer: { decision: 'request-changes', feedback: 'tighten scope' },
+      .mockImplementationOnce(async () => {
+        meta.answerAttachments = [attachment];
+        return {
+          humanTaskId: 'eg-validation-si-a-0',
+          status: 'rejected',
+          answer: { decision: 'request-changes', feedback: 'tighten scope' },
+          attachments: [attachment],
+        };
       })
       .mockResolvedValueOnce({
         humanTaskId: 'eg-validation-si-a-0',
@@ -632,7 +840,9 @@ describe('orchestrator durable handler', () => {
     const starts = stageStarts();
     expect(starts).toHaveLength(2);
     expect(starts[0].resumeFrom).toBeNull();
+    expect(starts[0].attachments).toEqual([]);
     expect(starts[1].resumeFrom).toBe('eg-validation-si-a-0');
+    expect(starts[1].attachments).toEqual([attachment]);
     expect(step).toHaveBeenCalledWith('stage-validation-revision-a-1', expect.any(Function));
   });
 
@@ -788,6 +998,26 @@ describe('orchestrator durable handler', () => {
     expect(starts.length).toBeGreaterThan(0);
     for (const rs of starts) {
       expect(rs.requestedCli).toBeUndefined();
+    }
+  });
+
+  it('forwards the snapshotted lane sync policy to run-stage-start', async () => {
+    deps.store.getExecution = vi.fn(async () => ({ ...META, laneSyncPolicy: 'before-stage' }));
+    await __durableHandler({ action: 'start', intentId: 'i1', executionId: 'i1' }, ctx, deps);
+    const starts = stageStarts();
+    expect(starts.length).toBeGreaterThan(0);
+    for (const rs of starts) {
+      expect(rs.laneSyncPolicy).toBe('before-stage');
+    }
+  });
+
+  it.each([undefined, 'none'])('omits laneSyncPolicy when META has %j', async (laneSyncPolicy) => {
+    deps.store.getExecution = vi.fn(async () => ({ ...META, laneSyncPolicy }));
+    await __durableHandler({ action: 'start', intentId: 'i1', executionId: 'i1' }, ctx, deps);
+    const starts = stageStarts();
+    expect(starts.length).toBeGreaterThan(0);
+    for (const rs of starts) {
+      expect(rs).not.toHaveProperty('laneSyncPolicy');
     }
   });
 
@@ -1658,6 +1888,177 @@ describe('retired-run ownership', () => {
   });
 });
 
+describe('unused intent branch cleanup', () => {
+  // The store's lease claim, over whatever getExecution returns: the same
+  // run must own the execution, in the same space, in one of `statuses`.
+  beforeEach(() => {
+    deps.store.claimBranchCleanup = vi.fn(async ({ runId, projectId, statuses }) => {
+      const current = await deps.store.getExecution('i1', { consistentRead: true });
+      return current &&
+        current.orchestratorRunId === runId &&
+        current.projectId === projectId &&
+        statuses.includes(current.status)
+        ? { ...current, branchCleanupLeaseUntil: new Date(Date.now() + 600_000).toISOString() }
+        : null;
+    });
+    deps.store.releaseBranchCleanup = vi.fn(async () => true);
+  });
+  // META as the store holds it: the claim's token and terminal status land
+  // here, so the cleanup step's consistent re-read sees this run's outcome.
+  const trackMeta = () => {
+    const state = { ...META };
+    deps.store.getExecution = vi.fn(async () => ({ ...state }));
+    deps.store.updateExecution = vi.fn(async (input) => {
+      if (input.orchestratorRunId) state.orchestratorRunId = input.orchestratorRunId;
+      if (input.status) state.status = input.status;
+      return { orchestratorRunId: state.orchestratorRunId };
+    });
+    return state;
+  };
+  const stepNames = () => {
+    const names = [];
+    const step = ctx.step;
+    ctx.step = (name, fn, options) => {
+      names.push(name);
+      return step(name, fn, options);
+    };
+    return names;
+  };
+  const start = () =>
+    __durableHandler({ action: 'start', intentId: 'i1', executionId: 'i1' }, ctx, deps);
+  it('takes no cleanup step without a cleanup dependency (histories before it)', async () => {
+    trackMeta();
+    const names = stepNames();
+    expect((await start()).ok).toBe(true);
+    expect(names.filter((n) => n.startsWith('branch-cleanup'))).toEqual([]);
+  });
+  it('cleans up after a successful run and notes it on the timeline', async () => {
+    const state = trackMeta();
+    deps.deleteUnusedBranches = vi.fn(async () => [
+      { repoId: 'owner/repo', deleted: ['aidlc/i1'], kept: [] },
+    ]);
+    const names = stepNames();
+    expect((await start()).ok).toBe(true);
+    expect(names.at(-1)).toBe('branch-cleanup-succeeded');
+    expect(deps.deleteUnusedBranches).toHaveBeenCalledOnce();
+    expect(deps.deleteUnusedBranches.mock.calls[0][0]).toMatchObject({
+      executionId: 'i1',
+      branch: 'aidlc/i1',
+      repos: ['owner/repo'],
+      status: 'SUCCEEDED',
+      orchestratorRunId: state.orchestratorRunId,
+    });
+    expect(deps.store.appendEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'v2.branches.cleaned',
+        summary: 'Deleted the unused intent branch from 1 unchanged repository: owner/repo',
+      }),
+    );
+  });
+  it('cleans up after a failed run', async () => {
+    trackMeta();
+    deps.deleteUnusedBranches = vi.fn(async () => []);
+    deps.loadPlan.mockResolvedValue({ valid: true, plan: { stages: [{ stageId: 'a' }] } });
+    deps.invokeRuntime = withInitWs(ctx, async () => {
+      throw new Error('AgentCore 500');
+    });
+    const names = stepNames();
+    expect((await start()).reason).toBe('orchestrator_error');
+    expect(names.at(-1)).toBe('branch-cleanup-orchestrator_error');
+    expect(deps.deleteUnusedBranches).toHaveBeenCalledOnce();
+    expect(deps.deleteUnusedBranches.mock.calls[0][0].status).toBe('FAILED');
+  });
+  it('leaves the branches to a relaunch that took ownership', async () => {
+    const state = trackMeta();
+    deps.deleteUnusedBranches = vi.fn(async () => []);
+    const update = deps.store.updateExecution;
+    deps.store.updateExecution = vi.fn(async (input) => {
+      const out = await update(input);
+      if (input.status === 'SUCCEEDED') state.orchestratorRunId = 'run-relaunch';
+      return out;
+    });
+    expect((await start()).ok).toBe(true);
+    expect(deps.deleteUnusedBranches).not.toHaveBeenCalled();
+  });
+  it('cleans up a run the intents API cancelled, in its own invocation', async () => {
+    deps.store.getExecution = vi.fn(async () => ({
+      ...META,
+      status: 'CANCELLED',
+      orchestratorRunId: 'run-1',
+    }));
+    deps.deleteUnusedBranches = vi.fn(async () => [
+      { repoId: 'owner/repo', deleted: ['aidlc/i1'], kept: [] },
+    ]);
+    const names = stepNames();
+    const res = await __durableHandler(
+      {
+        action: 'cleanup-branches',
+        projectId: 'p1',
+        intentId: 'i1',
+        executionId: 'i1',
+        runId: 'run-1',
+      },
+      ctx,
+      deps,
+    );
+    expect(res).toEqual({ ok: true, repositories: 1 });
+    expect(names).toEqual(['branches-clean']);
+    expect(deps.store.claimBranchCleanup).toHaveBeenCalledWith(
+      expect.objectContaining({ runId: 'run-1', statuses: ['CANCELLED', 'FAILED'] }),
+    );
+    expect(deps.store.releaseBranchCleanup).toHaveBeenCalledOnce();
+    expect(deps.deleteUnusedBranches.mock.calls[0][0]).toMatchObject({
+      executionId: 'i1',
+      status: 'CANCELLED',
+    });
+    expect(deps.store.appendEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'v2.branches.cleaned' }),
+    );
+  });
+  it.each([
+    ['a relaunch owns the execution', { status: 'CANCELLED', orchestratorRunId: 'run-2' }],
+    ['the run is active again', { status: 'RUNNING', orchestratorRunId: 'run-1' }],
+    ['another space asked', { status: 'CANCELLED', orchestratorRunId: 'run-1', projectId: 'p2' }],
+  ])('cleans nothing up when %s', async (_label, patch) => {
+    deps.store.getExecution = vi.fn(async () => ({ ...META, ...patch }));
+    deps.deleteUnusedBranches = vi.fn(async () => []);
+    const res = await __durableHandler(
+      {
+        action: 'cleanup-branches',
+        projectId: 'p1',
+        intentId: 'i1',
+        executionId: 'i1',
+        runId: 'run-1',
+      },
+      ctx,
+      deps,
+    );
+    expect(res).toEqual({ ok: true, skipped: true });
+    expect(deps.deleteUnusedBranches).not.toHaveBeenCalled();
+  });
+  it('ignores a cleanup request without a cleanup dependency', async () => {
+    const res = await __durableHandler(
+      {
+        action: 'cleanup-branches',
+        projectId: 'p1',
+        intentId: 'i1',
+        executionId: 'i1',
+        runId: 'run-1',
+      },
+      ctx,
+      deps,
+    );
+    expect(res).toEqual({ ok: false, reason: 'unavailable' });
+  });
+  it('never fails the run when the cleanup fails', async () => {
+    trackMeta();
+    deps.deleteUnusedBranches = vi.fn(async () => {
+      throw new Error('provider down');
+    });
+    expect(await start()).toEqual({ ok: true, intentId: 'i1', stages: 2 });
+    expect(deps.deleteUnusedBranches).toHaveBeenCalledOnce();
+  });
+});
 // ── WP3: unit DAG promotion (docs/v2-parallel.md) ──
 
 describe('unit DAG promotion after the producing stage succeeds', () => {
@@ -1883,6 +2284,49 @@ describe('WP5 — parallel sections: lanes, skeleton, ladder, halt-and-ask', () 
   const start = () =>
     __durableHandler({ action: 'start', intentId: 'i1', executionId: 'i1' }, ctx, deps);
 
+  it('issues each dispatch the grant its registry scope declares', async () => {
+    deps.engineData = true;
+    deps.issueGatewayGrant = vi.fn(async (scope) => `gw:${scope.mode}`);
+    const res = await start();
+    expect(res.ok).toBe(true);
+    const grants = Object.fromEntries(invokes.map((p) => [p.command, p.gatewayGrant ?? null]));
+    expect(grants).toEqual({
+      'init-ws-start': 'gw:execution',
+      'run-stage-start': 'gw:stage',
+      'derive-artifacts': 'gw:execution',
+      'promote-units': 'gw:execution',
+      'init-lane': 'gw:execution',
+      'merge-lane': 'gw:execution',
+    });
+    expect(checkpointInvokes.every((p) => p.gatewayGrant === 'gw:execution')).toBe(true);
+    for (const [scope] of deps.issueGatewayGrant.mock.calls) {
+      expect(scope).toMatchObject({ projectId: 'p1', intentId: 'i1', executionId: 'i1' });
+    }
+  });
+
+  it('retires every lane grant by jti — lane stages at settle, lane git after each command', async () => {
+    deps.engineData = true;
+    deps.issueGatewayGrant = vi.fn(
+      async (scope, options) => `gw:${scope.mode}:${options?.randomId?.() ?? 'unpinned'}`,
+    );
+    deps.retireGatewayGrant = vi.fn(async () => ({ retired: true }));
+    deps.store.addPendingGrantRetirements = vi.fn(async () => []);
+    deps.store.failStageAttemptForGrantRetirement = vi.fn(async () => null);
+    const res = await start();
+    expect(res.ok).toBe(true);
+    const signed = [...invokes, ...checkpointInvokes].map((p) => p.gatewayGrant.split(':')[2]);
+    expect(signed).not.toContain('unpinned');
+    const retired = deps.retireGatewayGrant.mock.calls.map(([r]) => r.grantId);
+    expect(new Set(retired)).toEqual(new Set(signed));
+    expect(retired).toHaveLength(new Set(signed).size);
+    for (const command of ['init-lane', 'merge-lane']) {
+      for (const payload of invokes.filter((p) => p.command === command)) {
+        expect(retired).toContain(payload.gatewayGrant.split(':')[2]);
+      }
+    }
+    expect(deps.store.addPendingGrantRetirements).not.toHaveBeenCalled();
+  });
+
   it('runs the full section lifecycle: skeleton lane solo, then remaining lanes, each with init-lane → stages → merge-lane', async () => {
     const res = await start();
     expect(res.ok).toBe(true);
@@ -2048,15 +2492,23 @@ describe('WP5 — parallel sections: lanes, skeleton, ladder, halt-and-ask', () 
       return { ok: true, state: 'SUCCEEDED' };
     });
     const res = await start();
-    // Halt gate auto-answers with NO parseable choice → the gate RE-ASKS a
-    // bounded number of times (abort must be explicit), then the deterministic
-    // fallback is ABORT (never silent continuation).
+    // Gates auto-answer with NO parseable choice. The lane retry gate re-asks,
+    // then leaves the unit failed; the halt gate RE-ASKS a bounded number of
+    // times (abort must be explicit), then the deterministic fallback is ABORT
+    // (never silent continuation).
     expect(res).toMatchObject({ ok: false, reason: 'section_aborted' });
     expect(res.detail).toContain('auth');
     const eventCallsHalt = deps.store.appendEvent.mock.calls.map((c) => c[0]);
+    expect(eventCallsHalt.some((e) => e.type === 'v2.unit.retry_declined')).toBe(true);
     expect(eventCallsHalt.some((e) => e.type === 'v2.units.halt_reask')).toBe(true);
-    // Lane bookkeeping: auth FAILED with the failing stage recorded.
-    expect(unitStates.map((u) => `${u.slug}:${u.state}`)).toEqual(['auth:RUNNING', 'auth:FAILED']);
+    // Lane bookkeeping: auth FAILED with the failing stage recorded (waiting on
+    // its retry gate, left failed, ended).
+    expect(unitStates.map((u) => `${u.slug}:${u.state}`)).toEqual([
+      'auth:RUNNING',
+      'auth:FAILED',
+      'auth:FAILED',
+      'auth:FAILED',
+    ]);
     expect(unitStates[1].fields.failureReason).toContain('cg');
     // billing's lane never started (skeleton failed before fan-out widened).
     expect(stageStarts().some((p) => p.unitSlug === 'billing')).toBe(false);
@@ -2083,7 +2535,12 @@ describe('WP5 — parallel sections: lanes, skeleton, ladder, halt-and-ask', () 
     const res = await start();
 
     expect(res).toMatchObject({ ok: false, reason: 'section_aborted' });
-    expect(unitStates.map((u) => `${u.slug}:${u.state}`)).toEqual(['auth:RUNNING', 'auth:FAILED']);
+    expect(unitStates.map((u) => `${u.slug}:${u.state}`)).toEqual([
+      'auth:RUNNING',
+      'auth:FAILED',
+      'auth:FAILED',
+      'auth:FAILED',
+    ]);
     expect(unitStates[1].fields.failureReason).toContain('plan_approval_missing');
     expect(stageStarts().some((p) => p.command === 'merge-lane' && p.unitSlug === 'auth')).toBe(
       false,
@@ -2330,6 +2787,65 @@ describe('PR per unit delivery', () => {
     expect(unitStates.map((row) => row.state)).not.toContain('PR_DRAFT');
   });
 
+  it.each([
+    ['the projection returns', { commandThrows: false, recordFails: false }],
+    ['the projection command throws too', { commandThrows: true, recordFails: false }],
+    ['the jti cannot even be recorded', { commandThrows: true, recordFails: true }],
+  ])('fails the lane when the unit-PR grant cannot be retired (%s)', async (_label, mode) => {
+    const { Logger } = await import('@aws-lambda-powertools/logger');
+    const log = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
+    configure({
+      statusFor: async ({ number }) => ({
+        providerId: `provider-${number}`,
+        number,
+        url: `https://example.test/pr/${number}`,
+        sourceBranch: 'aidlc/i1--s1-unit-auth',
+        targetBranch: 'aidlc/i1',
+        headSha: `head-${number}`,
+        targetSha: 'intent-before',
+        state: 'open',
+        draft: true,
+        mergeable: true,
+      }),
+    });
+    ctx.step = retryingStep(ctx);
+    deps.engineData = true;
+    deps.issueGatewayGrant = vi.fn(
+      async (scope, options) => `gw:${scope.mode}:${options?.randomId?.() ?? 'unpinned'}`,
+    );
+    const runtime = deps.invokeRuntime;
+    let projectionJti = null;
+    deps.invokeRuntime = vi.fn(async (payload, ...rest) => {
+      if (payload.command === 'record-unit-pr') {
+        projectionJti = payload.gatewayGrant.split(':')[2];
+        if (mode.commandThrows) throw new Error('graph unavailable');
+      }
+      return runtime(payload, ...rest);
+    });
+    deps.retireGatewayGrant = vi.fn(async ({ grantId }) => {
+      if (grantId === projectionJti) throw new Error('AccessDeniedException');
+      return { retired: true };
+    });
+    deps.store.addPendingGrantRetirements = vi.fn(async ({ grantIds }) => {
+      if (mode.recordFails) throw new Error('ThrottlingException');
+      return grantIds;
+    });
+    deps.store.failStageAttemptForGrantRetirement = vi.fn(async () => null);
+    try {
+      await start();
+    } finally {
+      log.mockRestore();
+    }
+    expect(projectionJti).toMatch(/^[0-9a-f-]{36}$/);
+    expect(deps.store.addPendingGrantRetirements).toHaveBeenCalledWith({
+      executionId: 'i1',
+      grantIds: [projectionJti],
+    });
+    const failed = unitStates.find((row) => row.slug === 'auth' && row.state === 'FAILED');
+    expect(failed?.fields?.failureReason).toContain('gateway_grant_retirement_failed');
+    expect(unitStates.map((row) => row.state)).not.toContain('PR_DRAFT');
+  });
+
   it('replaces a closed unit PR with a new creation attempt', async () => {
     const calls = new Map();
     configure({
@@ -2439,6 +2955,72 @@ describe('PR per unit delivery', () => {
     );
     expect(deps.invokeRuntime.mock.calls.map(([, , target]) => target)).toEqual(
       expect.arrayContaining([MANAGED_RUNTIME_TARGET]),
+    );
+  });
+
+  // A squash (or rebase) merge leaves a new commit on the intent branch; the
+  // promoted head itself never becomes an ancestor of it.
+  const squashMerged = ({ headSha = (number) => `head-${number}` } = {}) => {
+    const calls = new Map();
+    return async ({ number }) => {
+      const call = (calls.get(number) ?? 0) + 1;
+      calls.set(number, call);
+      const merged = call >= 3;
+      return {
+        providerId: `provider-${number}`,
+        number,
+        url: `https://example.test/pr/${number}`,
+        sourceBranch: 'aidlc/i1--s1-unit-auth',
+        targetBranch: 'aidlc/i1',
+        headSha: merged ? headSha(number) : `head-${number}`,
+        targetSha: 'intent-before',
+        state: merged ? 'merged' : 'open',
+        draft: call < 3,
+        mergeable: true,
+        mergeResultSha: merged ? `squash-${number}` : null,
+      };
+    };
+  };
+  it('integrates a squash-merged unit PR whose merge result is on the intent branch', async () => {
+    configure({ statusFor: squashMerged() });
+    deps.unitPrProvider.isAncestor.mockImplementation(async ({ ancestorSha }) =>
+      ancestorSha.startsWith('squash-'),
+    );
+    const result = await start();
+    expect(result.ok).toBe(true);
+    expect(deps.unitPrProvider.isAncestor.mock.calls.map(([args]) => args.ancestorSha)).toEqual([
+      'head-7',
+      'squash-7',
+    ]);
+    expect(unitStates.map((row) => row.state)).toContain('MERGED');
+    expect(unitStates.map((row) => row.state)).not.toContain('FAILED');
+    expect(unitPrStates).toContainEqual(
+      expect.objectContaining({
+        repository: 'owner/repo',
+        state: 'MERGED',
+        fields: expect.objectContaining({ repositoryOutcome: 'merged' }),
+      }),
+    );
+  });
+  it('fails a merged unit PR whose head moved after promotion, saying a retry will not help', async () => {
+    configure({ statusFor: squashMerged({ headSha: (number) => `pushed-after-${number}` }) });
+    deps.unitPrProvider.isAncestor.mockImplementation(async ({ ancestorSha }) =>
+      ancestorSha.startsWith('squash-'),
+    );
+    await start();
+    expect(deps.unitPrProvider.isAncestor.mock.calls.map(([args]) => args.ancestorSha)).toEqual([
+      'head-7',
+    ]);
+    expect(unitPrStates).toContainEqual(
+      expect.objectContaining({
+        repository: 'owner/repo',
+        state: 'FAILED',
+        fields: expect.objectContaining({ repositoryOutcome: 'ready_head_not_on_intent' }),
+      }),
+    );
+    const failed = unitStates.find((row) => row.slug === 'auth' && row.state === 'FAILED');
+    expect(failed.fields.failureReason).toBe(
+      "unit-pr: ready_head_not_on_intent (the merged pull request's changes are not on aidlc/i1; a retry will not change this)",
     );
   });
 
@@ -3144,7 +3726,10 @@ describe('WP5 — engine-gate decisions', () => {
 
   it('halt-and-ask RETRY re-runs the failed lane under fresh round identities and completes the run', async () => {
     let cgBillingAttempts = 0;
-    deps.store.getHumanTask = gateReads({ 'eg-halt': { answer: { decision: 'retry' } } });
+    deps.store.getHumanTask = gateReads({
+      'eg-lane-retry': { answer: { decision: 'leave-failed' } },
+      'eg-halt': { answer: { decision: 'retry' } },
+    });
     deps.invokeRuntime = makeRuntime(ctx, (payload) => {
       if (payload.command === 'init-ws-start') return { ok: true };
       if (payload.command === 'promote-units') return { ok: true, unitCount: 2, batchCount: 2 };
@@ -3168,23 +3753,352 @@ describe('WP5 — engine-gate decisions', () => {
     const billingSessionStops = deps.stopSession.mock.calls.filter(
       ([sessionId]) => sessionId === billingSessionId,
     );
-    expect(billingSessionStops).toHaveLength(2);
-    const retryReleaseOrder = deps.stopSession.mock.invocationCallOrder.find(
+    // Stops: while the lane retry gate is open, before the halt-and-ask retry,
+    // and after the merge.
+    expect(billingSessionStops).toHaveLength(3);
+    const retryReleaseOrder = deps.stopSession.mock.invocationCallOrder.filter(
       (_, index) => deps.stopSession.mock.calls[index][0] === billingSessionId,
-    );
+    )[1];
     const retryStageOrder = deps.invokeRuntime.mock.invocationCallOrder.filter((_, index) => {
       const payload = deps.invokeRuntime.mock.calls[index][0];
       return payload.stageId === 'cg' && payload.unitSlug === 'billing';
     })[1];
     expect(retryReleaseOrder).toBeLessThan(retryStageOrder);
-    // Lane states: billing FAILED (round 0) then revived RUNNING → MERGED.
+    // Lane states: billing FAILED (round 0: retry gate, left failed, ended) then
+    // revived RUNNING → MERGED.
     const billing = unitStates.filter((u) => u.slug === 'billing').map((u) => u.state);
-    expect(billing).toEqual(['RUNNING', 'FAILED', 'RUNNING', 'MERGING', 'MERGED']);
+    expect(billing).toEqual([
+      'RUNNING',
+      'FAILED',
+      'FAILED',
+      'FAILED',
+      'RUNNING',
+      'MERGING',
+      'MERGED',
+    ]);
     // The retry-round revive CAS accepts FAILED/BLOCKED lanes.
     const revive = unitStates.filter((u) => u.slug === 'billing' && u.state === 'RUNNING')[1];
     expect(revive.fromStates).toContain('FAILED');
     const eventCalls = deps.store.appendEvent.mock.calls.map((c) => c[0]);
     expect(eventCalls.find((e) => e.type === 'v2.units.halt_decision')?.summary).toContain('retry');
+  });
+
+  describe('lane retry gate: retry a failed lane stage straight away', () => {
+    // billing's cg fails `failures` times, then succeeds.
+    const failingBilling = (failures) => {
+      let attempts = 0;
+      return makeRuntime(ctx, (payload) => {
+        if (payload.command === 'init-ws-start') return { ok: true };
+        if (payload.command === 'promote-units') return { ok: true, unitCount: 2, batchCount: 2 };
+        if (payload.stageId === 'cg' && payload.unitSlug === 'billing') {
+          attempts += 1;
+          if (attempts <= failures) return { ok: false, state: 'FAILED', reason: 'sensor_blocked' };
+        }
+        return { ok: true, state: 'SUCCEEDED' };
+      });
+    };
+    const gatesCreated = () =>
+      deps.store.createHumanTask.mock.calls.map(([gate]) => gate.humanTaskId);
+    // Engine gates open first (no row yet), then read back answered.
+    const answers = (byPrefix) => {
+      const answered = gateReads(byPrefix);
+      return vi.fn(async (executionId, id) => {
+        if (
+          String(id).startsWith('eg-') &&
+          !deps.store.createHumanTask.mock.calls.some(([gate]) => gate.humanTaskId === id)
+        )
+          return null;
+        return answered(executionId, id);
+      });
+    };
+    const events = () => deps.store.appendEvent.mock.calls.map(([event]) => event);
+
+    it('asks on a gate owned by the unit and retries the stage without halt-and-ask', async () => {
+      deps.store.getHumanTask = answers({
+        'eg-lane-retry-s1-billing-cg-a0': { answer: { decision: 'retry' } },
+      });
+      deps.invokeRuntime = failingBilling(1);
+      const res = await start();
+      expect(res.ok).toBe(true);
+      const cgBilling = stageStarts().filter((p) => p.stageId === 'cg' && p.unitSlug === 'billing');
+      expect(cgBilling.map((p) => p.stageCallbackId)).toEqual([
+        'cb-stage-cb-cg-s1-u-billing',
+        'cb-stage-cb-cg-s1-u-billing-a1',
+      ]);
+      const gate = deps.store.createHumanTask.mock.calls
+        .map(([g]) => g)
+        .find((g) => g.humanTaskId.startsWith('eg-lane-retry'));
+      expect(gate).toMatchObject({ unitSlug: 'billing', sectionIndex: 1, laneGate: true });
+      // Sibling lanes need META RUNNING (credentials, pushes): the lane gate
+      // never parks it or takes its pointer, opening or unparking.
+      const metaWrites = deps.store.updateExecution.mock.calls.map(([input]) => input);
+      const laneRetry = (id) => String(id).startsWith('eg-lane-retry');
+      expect(
+        metaWrites.some(
+          (w) => laneRetry(w.pendingHumanTaskId) || laneRetry(w.ifPendingHumanTaskId),
+        ),
+      ).toBe(false);
+      expect(gate.prompt).toContain('Unit billing failed at cg: sensor_blocked');
+      expect(gate.options).toEqual(['retry', 'request-changes', 'leave-failed']);
+      expect(gatesCreated().some((id) => id.startsWith('eg-halt'))).toBe(false);
+      const billing = unitStates.filter((u) => u.slug === 'billing').map((u) => u.state);
+      expect(billing).toEqual(['RUNNING', 'FAILED', 'RUNNING', 'MERGING', 'MERGED']);
+      const waiting = unitStates.find((u) => u.slug === 'billing' && u.state === 'FAILED');
+      expect(waiting.fields.blockedReason).toContain(
+        'retry this stage, request changes, or leave it failed',
+      );
+      const revived = unitStates.filter((u) => u.slug === 'billing' && u.state === 'RUNNING')[1];
+      expect(revived).toMatchObject({
+        fromStates: ['FAILED'],
+        fields: { failureReason: null, blockedReason: null },
+      });
+      expect(events().find((e) => e.type === 'v2.unit.retry')?.summary).toContain(
+        'retrying cg (attempt 1)',
+      );
+      // The waiting lane gave up its runtime session before the retry ran.
+      const billingSessionId = 'aidlc-intent-i1-s1-billing'.padEnd(33, '0');
+      expect(deps.stopSession.mock.calls.some(([id]) => id === billingSessionId)).toBe(true);
+    });
+
+    it('asks again with a new identity when the retry fails too', async () => {
+      deps.store.getHumanTask = answers({
+        'eg-lane-retry-s1-billing-cg-a0': { answer: { decision: 'retry' } },
+        'eg-lane-retry-s1-billing-cg-a1': { answer: { decision: 'retry' } },
+      });
+      deps.invokeRuntime = failingBilling(2);
+      const res = await start();
+      expect(res.ok).toBe(true);
+      const cgBilling = stageStarts().filter((p) => p.stageId === 'cg' && p.unitSlug === 'billing');
+      expect(cgBilling.map((p) => p.stageCallbackId)).toEqual([
+        'cb-stage-cb-cg-s1-u-billing',
+        'cb-stage-cb-cg-s1-u-billing-a1',
+        'cb-stage-cb-cg-s1-u-billing-a2',
+      ]);
+      const retryGates = gatesCreated().filter((id) => id.startsWith('eg-lane-retry'));
+      expect(retryGates).toHaveLength(2);
+      expect(
+        deps.store.createHumanTask.mock.calls
+          .map(([g]) => g)
+          .find((g) => g.humanTaskId.startsWith('eg-lane-retry-s1-billing-cg-a1')).prompt,
+      ).toContain('(retry 1)');
+    });
+
+    it('leave-failed ends the lane as before, so halt-and-ask still decides', async () => {
+      deps.store.getHumanTask = answers({
+        'eg-lane-retry-s1-billing-cg-a0': { answer: { decision: 'leave-failed' } },
+        'eg-halt': { answer: { decision: 'abort' } },
+      });
+      deps.invokeRuntime = failingBilling(1);
+      const res = await start();
+      expect(res).toMatchObject({ ok: false, reason: 'section_aborted' });
+      expect(gatesCreated().some((id) => id.startsWith('eg-halt'))).toBe(true);
+      expect(events().some((e) => e.type === 'v2.unit.retry_declined')).toBe(true);
+      expect(events().some((e) => e.type === 'v2.unit.failed' && e.unitSlug === 'billing')).toBe(
+        true,
+      );
+      const cgBilling = stageStarts().filter((p) => p.stageId === 'cg' && p.unitSlug === 'billing');
+      expect(cgBilling).toHaveLength(1);
+    });
+
+    it('re-asks an answer that is neither option', async () => {
+      deps.store.getHumanTask = answers({
+        'eg-lane-retry-s1-billing-cg-a0-q1': { answer: { decision: 'retry' } },
+        'eg-lane-retry-s1-billing-cg-a0': { answer: { decision: 'maybe' } },
+      });
+      deps.invokeRuntime = failingBilling(1);
+      const res = await start();
+      expect(res.ok).toBe(true);
+      const retryGates = gatesCreated().filter((id) => id.startsWith('eg-lane-retry'));
+      expect(retryGates).toHaveLength(2);
+      expect(
+        deps.store.createHumanTask.mock.calls
+          .map(([g]) => g)
+          .find((g) => g.humanTaskId.startsWith('eg-lane-retry-s1-billing-cg-a0-q1')).prompt,
+      ).toContain('was not retry, request-changes or leave-failed');
+    });
+
+    it('tells the retried stage why it failed, without guidance on a plain retry', async () => {
+      deps.store.getHumanTask = answers({
+        'eg-lane-retry-s1-billing-cg-a0': { answer: { decision: 'retry' } },
+      });
+      deps.invokeRuntime = failingBilling(1);
+      await start();
+      const [first, second] = stageStarts().filter(
+        (p) => p.stageId === 'cg' && p.unitSlug === 'billing',
+      );
+      expect(first.retry).toBeUndefined();
+      expect(second.retry).toEqual({
+        reason: 'sensor_blocked',
+        detail: null,
+        output: null,
+        guidance: null,
+        discardUnpushed: false,
+      });
+    });
+
+    it('request-changes retries with the human guidance', async () => {
+      deps.store.getHumanTask = answers({
+        'eg-lane-retry-s1-billing-cg-a0': {
+          answer: { decision: 'request-changes', feedback: 'Use the fixture helper instead' },
+        },
+      });
+      deps.invokeRuntime = failingBilling(1);
+      const res = await start();
+      expect(res.ok).toBe(true);
+      const cgBilling = stageStarts().filter((p) => p.stageId === 'cg' && p.unitSlug === 'billing');
+      expect(cgBilling).toHaveLength(2);
+      expect(cgBilling[1].retry).toMatchObject({ guidance: 'Use the fixture helper instead' });
+      expect(events().find((e) => e.type === 'v2.unit.retry')?.summary).toContain('with guidance');
+    });
+
+    it('a failed undo keeps the undo, and the rejection output, for the next retry', async () => {
+      deps.store.getHumanTask = answers({
+        'eg-lane-retry-s1-billing-cg-a0': { answer: { decision: 'retry' } },
+        'eg-lane-retry-s1-billing-cg-a1': { answer: { decision: 'retry' } },
+      });
+      const failures = [
+        { reason: 'push_failed', detail: 'rejected', output: 'remote: secret in a.js:1' },
+        { reason: 'discard_unpushed_failed', detail: 'acme/api: fetch_failed' },
+      ];
+      deps.invokeRuntime = makeRuntime(ctx, (payload) => {
+        if (payload.command === 'init-ws-start') return { ok: true };
+        if (payload.command === 'promote-units') return { ok: true, unitCount: 2, batchCount: 2 };
+        if (payload.stageId === 'cg' && payload.unitSlug === 'billing' && failures.length) {
+          return { ok: false, state: 'FAILED', ...failures.shift() };
+        }
+        return { ok: true, state: 'SUCCEEDED' };
+      });
+      const res = await start();
+      expect(res.ok).toBe(true);
+      const third = stageStarts().filter((p) => p.stageId === 'cg' && p.unitSlug === 'billing')[2];
+      expect(third.retry).toMatchObject({
+        reason: 'discard_unpushed_failed',
+        output: 'remote: secret in a.js:1',
+        discardUnpushed: true,
+      });
+      const secondGate = deps.store.createHumanTask.mock.calls
+        .map(([g]) => g)
+        .find((g) => g.humanTaskId.startsWith('eg-lane-retry-s1-billing-cg-a1'));
+      expect(secondGate.prompt).toContain('undo the unpushed commits');
+    });
+
+    it('a rejected push retries with its output and its unpushed commits undone', async () => {
+      deps.store.getHumanTask = answers({
+        'eg-lane-retry-s1-billing-cg-a0': { answer: { decision: 'retry' } },
+      });
+      let attempts = 0;
+      deps.invokeRuntime = makeRuntime(ctx, (payload) => {
+        if (payload.command === 'init-ws-start') return { ok: true };
+        if (payload.command === 'promote-units') return { ok: true, unitCount: 2, batchCount: 2 };
+        if (payload.stageId === 'cg' && payload.unitSlug === 'billing' && ++attempts === 1) {
+          return {
+            ok: false,
+            state: 'FAILED',
+            reason: 'push_failed',
+            detail: 'repo: push_failed — rejected',
+            output: 'remote: secret found in src/config.js:3',
+          };
+        }
+        return { ok: true, state: 'SUCCEEDED' };
+      });
+      const res = await start();
+      expect(res.ok).toBe(true);
+      const gate = deps.store.createHumanTask.mock.calls
+        .map(([g]) => g)
+        .find((g) => g.humanTaskId.startsWith('eg-lane-retry'));
+      expect(gate.prompt).toContain('undo the unpushed commits');
+      const second = stageStarts().filter((p) => p.stageId === 'cg' && p.unitSlug === 'billing')[1];
+      expect(second.retry).toMatchObject({
+        reason: 'push_failed',
+        output: 'remote: secret found in src/config.js:3',
+        discardUnpushed: true,
+      });
+    });
+
+    it('retires the run when the retry gate is superseded', async () => {
+      deps.store.getHumanTask = answers({
+        'eg-lane-retry-s1-billing-cg-a0': { status: 'superseded' },
+      });
+      deps.invokeRuntime = failingBilling(1);
+      const res = await start();
+      expect(res).toMatchObject({ ok: false, reason: 'retired' });
+      expect(gatesCreated().some((id) => id.startsWith('eg-halt'))).toBe(false);
+    });
+
+    it.each([
+      [{ stopped: true }, true],
+      [{ stopped: false, notFound: true }, true],
+      [{ stopped: false, error: 'throttled' }, false],
+    ])(
+      'an immediate retry releases a dead lane attempt after stopping %o',
+      async (stopResult, released) => {
+        deps.store.getHumanTask = answers({
+          'eg-lane-retry-s1-billing-cg-a0': { answer: { decision: 'retry' } },
+          'eg-lane-retry-s1-billing-cg-a1': { answer: { decision: 'leave-failed' } },
+          'eg-halt': { answer: { decision: 'abort' } },
+        });
+        // The failed attempt left billing's cg RUNNING under a callback the
+        // lane no longer waits on (lane crash / refused duplicate start).
+        let staleRow = true;
+        const billingCg = planStageInstanceId('aidlc-v2@1', 'cg', 'billing', 1);
+        deps.store.getStage = vi.fn(async (_e, stageInstanceId) =>
+          staleRow && stageInstanceId === billingCg
+            ? { state: 'RUNNING', stageCallbackId: 'cb-stale' }
+            : null,
+        );
+        deps.store.failRunningStageAttempt = vi.fn(async (args) => {
+          if (args.stageCallbackId === 'cb-stale') staleRow = false;
+          return null;
+        });
+        deps.stopSession = vi.fn(async () => stopResult);
+        let cgBillingAttempts = 0;
+        deps.invokeRuntime = makeRuntime(ctx, (payload) => {
+          if (payload.command === 'init-ws-start') return { ok: true };
+          if (payload.command === 'promote-units') return { ok: true, unitCount: 2, batchCount: 2 };
+          if (payload.stageId === 'cg' && payload.unitSlug === 'billing') {
+            cgBillingAttempts += 1;
+            // The worker cannot claim a row RUNNING under another callback.
+            if (cgBillingAttempts === 1 || staleRow)
+              return { ok: false, state: 'FAILED', reason: 'stage_attempt_conflict' };
+          }
+          return { ok: true, state: 'SUCCEEDED' };
+        });
+        const res = await start();
+        const releases = deps.store.failRunningStageAttempt.mock.calls
+          .map(([args]) => args)
+          .filter((args) => args.stageCallbackId === 'cb-stale');
+        if (released) {
+          expect(releases).toEqual([
+            expect.objectContaining({ stageInstanceId: billingCg, runtimeError: 'lane_released' }),
+          ]);
+          // The first retry claims the stage; halt-and-ask is never needed.
+          expect(res.ok).toBe(true);
+          expect(cgBillingAttempts).toBe(2);
+          expect(gatesCreated().some((id) => id.startsWith('eg-halt'))).toBe(false);
+        } else {
+          // A session that may still run the old job is never released.
+          expect(releases).toEqual([]);
+          expect(cgBillingAttempts).toBe(2);
+          expect(res).toMatchObject({ ok: false, reason: 'section_aborted' });
+        }
+      },
+    );
+
+    it('keeps halting for a run whose load-meta checkpoint predates the gate', async () => {
+      // Replay a load-meta result recorded before laneFailurePolicy existed.
+      const step = ctx.step;
+      ctx.step = async (name, fn) => {
+        const result = await step(name, fn);
+        if (name !== 'load-meta' || !result) return result;
+        const { laneFailurePolicy: _marker, ...before } = result;
+        return before;
+      };
+      deps.store.getHumanTask = answers({ 'eg-halt': { answer: { decision: 'abort' } } });
+      deps.invokeRuntime = failingBilling(1);
+      const res = await start();
+      expect(res).toMatchObject({ ok: false, reason: 'section_aborted' });
+      expect(gatesCreated().some((id) => id.startsWith('eg-lane-retry'))).toBe(false);
+    });
   });
 
   it.each([
@@ -3455,6 +4369,13 @@ describe('WP5 — engine-gate decisions', () => {
     expect(invokes.filter((p) => p.command === 'merge-lane' && p.unitSlug === 'auth')).toHaveLength(
       2,
     );
+    // Only the revision restarts the integrated unit's branch from the intent
+    // branch (a squash or rebase merge leaves its commits off it).
+    expect(
+      invokes
+        .filter((p) => p.command === 'init-lane' && p.unitSlug === 'auth')
+        .map((p) => p.restartFromIntent),
+    ).toEqual([undefined, true]);
     // Revision stages resumed from the answered skeleton gate (feedback in).
     const revisionRuns = stageStarts().filter(
       (p) => p.unitSlug === 'auth' && String(p.resumeFrom ?? '').startsWith('eg-skeleton-s1'),
@@ -3844,6 +4765,24 @@ describe('WP6 — PR opened on SUCCEEDED (intent-pr)', () => {
     expect(deps.openPr.mock.calls[0][0].body.trim().endsWith('Closes #42')).toBe(true);
   });
 
+  it.each([
+    ['git.example.org', 'Closes #42'],
+    ['gitlab.com', 'Related issue: [#42](https://gitlab.com/group/web/-/issues/42)'],
+  ])('references an issue on %s from a self-managed merge request', async (host, reference) => {
+    deps.store.getExecution = vi.fn(async () => ({
+      ...META,
+      repos: ['gitlab:git.example.org/group/web'],
+      gitProvider: 'gitlab',
+      source: {
+        provider: 'gitlab-issues',
+        resourceId: '42',
+        resourceUrl: `https://${host}/group/web/-/issues/42`,
+      },
+    }));
+    await start();
+    expect(deps.openPr.mock.calls[0][0].body.trim().endsWith(reference)).toBe(true);
+  });
+
   it('links Jira tasks without claiming the PR will close them', async () => {
     deps.store.getExecution = vi.fn(async () => ({
       ...META,
@@ -4132,5 +5071,437 @@ describe('credential-free runtime payloads', () => {
     const result = await start();
     expect(result.ok).toBe(true);
     for (const payload of invokes) expect(payload).not.toHaveProperty('gitAuthor');
+  });
+});
+
+describe('gateway grant retirement by jti', () => {
+  const start = () =>
+    __durableHandler({ action: 'start', intentId: 'i1', executionId: 'i1' }, ctx, deps);
+  const grantIdOf = (payload) => payload.gatewayGrant?.split(':')[2] ?? null;
+  const allPayloads = () => [...invokes, ...checkpointInvokes];
+  const claimedRunId = () =>
+    deps.store.updateExecution.mock.calls.map(([c]) => c).find((c) => c.orchestratorRunId)
+      ?.orchestratorRunId;
+  let order;
+  beforeEach(() => {
+    order = [];
+    // Engine commands get execution grants only when engine data is enabled.
+    deps.engineData = true;
+    deps.issueGatewayGrant = vi.fn(async (scope, options) => {
+      const id = options?.randomId?.() ?? 'unpinned';
+      order.push(`issue:${scope.mode}:${id}`);
+      return `gw:${scope.mode}:${id}`;
+    });
+    deps.retireGatewayGrant = vi.fn(async ({ grantId }) => {
+      order.push(`retire:${grantId}`);
+      return { retired: true, alreadyRetired: false };
+    });
+    deps.awaitGrantIssuance = vi.fn(async () => {
+      order.push('await-issuance');
+      return { retiredAt: null, waitedMs: 0, bounded: false };
+    });
+    deps.store.addPendingGrantRetirements = vi.fn(async ({ grantIds }) => {
+      order.push(`pending:${grantIds.join(',')}`);
+      return grantIds;
+    });
+    deps.store.clearPendingGrantRetirements = vi.fn(async ({ grantIds }) => grantIds);
+    deps.store.failStageAttemptForGrantRetirement = vi.fn(async () => ({ state: 'FAILED' }));
+    const updateExecution = deps.store.updateExecution;
+    deps.store.updateExecution = vi.fn(async (input) => {
+      if (input.status) order.push(`status:${input.status}`);
+      return updateExecution(input);
+    });
+  });
+  const stageRetirements = () =>
+    deps.retireGatewayGrant.mock.calls.map(([r]) => r).filter((r) => r.stageId);
+
+  it('retires each stage grant when its callback arrives, before the next stage starts', async () => {
+    const res = await start();
+    expect(res.ok).toBe(true);
+    const starts = stageStarts();
+    const [a, b] = starts.map(grantIdOf);
+    expect(a).toMatch(/^[0-9a-f-]{36}$/);
+    expect(b).toMatch(/^[0-9a-f-]{36}$/);
+    expect(a).not.toBe(b);
+    expect(stageRetirements()).toEqual([
+      {
+        grantId: a,
+        executionId: 'i1',
+        stageId: 'a',
+        stageCallbackId: starts[0].stageCallbackId,
+        outcome: 'SUCCEEDED',
+      },
+      {
+        grantId: b,
+        executionId: 'i1',
+        stageId: 'b',
+        stageCallbackId: starts[1].stageCallbackId,
+        outcome: 'SUCCEEDED',
+      },
+    ]);
+    expect(order.indexOf(`retire:${a}`)).toBeLessThan(order.indexOf(`issue:stage:${b}`));
+  });
+
+  it('retires every synchronous command grant right after the command returns', async () => {
+    deps.openPr = vi.fn(async ({ repoId }) => ({
+      prUrl: `https://github.com/${repoId}/pull/7`,
+      prNumber: 7,
+    }));
+    const res = await start();
+    expect(res.ok).toBe(true);
+    const sync = allPayloads().filter((p) => p.command !== 'run-stage-start' && p.gatewayGrant);
+    expect(sync.map((p) => p.command)).toEqual(
+      expect.arrayContaining(['init-ws-start', 'create-workflow-checkpoint', 'record-pr']),
+    );
+    for (const payload of sync) {
+      const id = grantIdOf(payload);
+      expect(id).toMatch(/^[0-9a-f-]{36}$/);
+      // Issued, then retired before anything else is signed.
+      const issued = order.indexOf(`issue:execution:${id}`);
+      expect(order[issued + 1]).toBe(`retire:${id}`);
+    }
+    expect(new Set(sync.map(grantIdOf)).size).toBe(sync.length);
+    // The init-ws-start probe reads nothing, so it is sent without a grant.
+    const probe = deps.invokeRuntime.mock.calls.map(([p]) => p).find(isInitProbe);
+    expect(probe).toBeDefined();
+    expect(probe).not.toHaveProperty('gatewayGrant');
+    expect(deps.retireGatewayGrant).toHaveBeenCalledWith({
+      grantId: grantIdOf(sync.find((p) => p.command === 'init-ws-start')),
+      executionId: 'i1',
+      outcome: 'returned',
+    });
+    // Every grant the run signed is retired by jti; nothing is left to an
+    // execution-level write, and the run never writes one.
+    const issuedIds = order.filter((e) => e.startsWith('issue:')).map((e) => e.split(':')[2]);
+    const retiredIds = deps.retireGatewayGrant.mock.calls.map(([r]) => r.grantId);
+    expect(new Set(retiredIds)).toEqual(new Set(issuedIds));
+    expect(issuedIds).not.toContain('unpinned');
+    expect(order.at(-1)).toMatch(/^retire:/);
+  });
+
+  it('retires a synchronous grant when its command throws, then fails the run', async () => {
+    deps.invokeRuntime = makeRuntime(ctx, (payload) => {
+      if (payload.command === 'init-ws-start') throw new Error('AgentCore 500');
+      return okScript(payload);
+    });
+    const res = await start();
+    expect(res).toMatchObject({ ok: false, reason: 'orchestrator_error' });
+    const initWs = invokes.find((p) => p.command === 'init-ws-start');
+    expect(deps.retireGatewayGrant).toHaveBeenCalledWith({
+      grantId: grantIdOf(initWs),
+      executionId: 'i1',
+      outcome: 'error',
+    });
+    expect(order.indexOf(`retire:${grantIdOf(initWs)}`)).toBeLessThan(
+      order.indexOf('status:FAILED'),
+    );
+  });
+
+  it('re-signs the same jti when a synchronous step is re-driven, and retires it once', async () => {
+    const step = ctx.step;
+    ctx.step = async (name, fn, options) => {
+      if (name === 'init-ws-dispatch') await fn();
+      return step(name, fn, options);
+    };
+    await start();
+    const ids = invokes.filter((p) => p.command === 'init-ws-start').map(grantIdOf);
+    expect(ids).toHaveLength(2);
+    expect(new Set(ids).size).toBe(1);
+    expect(deps.retireGatewayGrant.mock.calls.filter(([r]) => r.grantId === ids[0])).toHaveLength(
+      1,
+    );
+  });
+
+  it('retires the parked leg and gives the resume leg a fresh jti', async () => {
+    deps.store.getExecution
+      .mockResolvedValueOnce(META)
+      .mockResolvedValue({ ...META, pendingHumanTaskId: 'h1' });
+    deps.loadPlan.mockResolvedValue({ valid: true, plan: { stages: [{ stageId: 'a' }] } });
+    deps.invokeRuntime = makeRuntime(ctx, (payload, n) => {
+      if (n === 1) return { ok: true };
+      if (n === 2) return { ok: true, state: 'WAITING_FOR_HUMAN', humanTaskId: 'h1' };
+      return { ok: true, state: 'SUCCEEDED' };
+    });
+    expect((await start()).ok).toBe(true);
+    const [parked, resumed] = stageStarts();
+    expect(resumed.resumeFrom).toBe('h1');
+    expect(grantIdOf(resumed)).not.toBe(grantIdOf(parked));
+    expect(stageRetirements().map((r) => [r.grantId, r.outcome])).toEqual([
+      [grantIdOf(parked), 'WAITING_FOR_HUMAN'],
+      [grantIdOf(resumed), 'SUCCEEDED'],
+    ]);
+    expect(order.indexOf(`retire:${grantIdOf(parked)}`)).toBeLessThan(
+      order.indexOf(`issue:stage:${grantIdOf(resumed)}`),
+    );
+  });
+
+  it('re-signs the same jti when the dispatch step is re-driven, and retires it once', async () => {
+    const step = ctx.step;
+    ctx.step = async (name, fn, options) => {
+      if (name === 'run-a') await fn();
+      return step(name, fn, options);
+    };
+    deps.loadPlan.mockResolvedValue({ valid: true, plan: { stages: [{ stageId: 'a' }] } });
+    deps.invokeRuntime = makeRuntime(ctx, (payload, n) =>
+      n === 1 ? { ok: true } : { ok: true, state: 'SUCCEEDED' },
+    );
+    await start();
+    const ids = stageStarts().map(grantIdOf);
+    expect(ids).toHaveLength(2);
+    expect(new Set(ids).size).toBe(1);
+    expect(stageRetirements()).toEqual([expect.objectContaining({ grantId: ids[0] })]);
+  });
+
+  it.each([
+    ['a FAILED verdict', { ok: false, state: 'FAILED', reason: 'boom' }, 'FAILED'],
+    ['a refused dispatch', null, 'FAILED'],
+  ])('retires the grant on %s', async (_label, verdict, outcome) => {
+    deps.loadPlan.mockResolvedValue({ valid: true, plan: { stages: [{ stageId: 'a' }] } });
+    const runtime = makeRuntime(ctx, (payload, n) => (n === 1 ? { ok: true } : verdict));
+    deps.invokeRuntime = verdict
+      ? runtime
+      : vi.fn(async (payload, ...rest) =>
+          payload.command === 'run-stage-start'
+            ? (invokes.push(payload), { ok: false, reason: 'job_already_running' })
+            : runtime(payload, ...rest),
+        );
+    await start();
+    const [attempt] = stageStarts();
+    expect(deps.retireGatewayGrant).toHaveBeenCalledWith(
+      expect.objectContaining({ grantId: grantIdOf(attempt), outcome }),
+    );
+  });
+
+  it('retires the stage grant when the dispatch itself throws', async () => {
+    deps.loadPlan.mockResolvedValue({ valid: true, plan: { stages: [{ stageId: 'a' }] } });
+    const runtime = makeRuntime(ctx, okScript);
+    deps.invokeRuntime = vi.fn(async (payload, ...rest) => {
+      if (payload.command === 'run-stage-start') {
+        invokes.push(payload);
+        throw new Error('socket hang up');
+      }
+      return runtime(payload, ...rest);
+    });
+    const res = await start();
+    expect(res).toMatchObject({ ok: false, reason: 'orchestrator_error' });
+    const [attempt] = stageStarts();
+    expect(stageRetirements()).toEqual([
+      expect.objectContaining({ grantId: grantIdOf(attempt), outcome: 'FAILED' }),
+    ]);
+    expect(order.indexOf(`retire:${grantIdOf(attempt)}`)).toBeLessThan(
+      order.indexOf('status:FAILED'),
+    );
+  });
+
+  it('retries a failed jti retirement and settles the stage only once it lands', async () => {
+    const attempts = [];
+    ctx.step = retryingStep(ctx, attempts);
+    let failures = 2;
+    deps.retireGatewayGrant = vi.fn(async ({ grantId, stageId }) => {
+      if (stageId && failures-- > 0) {
+        throw Object.assign(new Error('throttled'), {
+          name: 'ProvisionedThroughputExceededException',
+        });
+      }
+      order.push(`retire:${grantId}`);
+      return { retired: true, alreadyRetired: false };
+    });
+    deps.loadPlan.mockResolvedValue({ valid: true, plan: { stages: [{ stageId: 'a' }] } });
+    expect(await start()).toEqual({ ok: true, intentId: 'i1', stages: 1 });
+    expect(stageRetirements()).toHaveLength(3);
+    expect(attempts.map((a) => [a.name, a.attempt, a.decision.shouldRetry])).toEqual([
+      ['retire-grant-a', 1, true],
+      ['retire-grant-a', 2, true],
+    ]);
+    // Bounded exponential backoff.
+    expect(attempts[0].decision.delay.seconds).toBeGreaterThanOrEqual(2);
+    expect(attempts[1].decision.delay.seconds).toBeGreaterThanOrEqual(5);
+    expect(deps.store.addPendingGrantRetirements).not.toHaveBeenCalled();
+  });
+
+  it.each(['SUCCEEDED', 'WAITING_FOR_HUMAN'])(
+    'fails a %s stage attempt, its row and the run when the jti retirement exhausts its retries',
+    async (verdict) => {
+      const { Logger } = await import('@aws-lambda-powertools/logger');
+      const log = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
+      const attempts = [];
+      ctx.step = retryingStep(ctx, attempts);
+      deps.retireGatewayGrant = vi.fn(async ({ grantId, stageId }) => {
+        if (stageId) throw Object.assign(new Error('denied'), { name: 'AccessDeniedException' });
+        order.push(`retire:${grantId}`);
+        return { retired: true };
+      });
+      deps.invokeRuntime = makeRuntime(ctx, (payload) =>
+        payload.command === 'run-stage-start'
+          ? { ok: true, state: verdict, ...(verdict === 'SUCCEEDED' ? {} : { humanTaskId: 'h1' }) }
+          : okScript(payload),
+      );
+      try {
+        const res = await start();
+        expect(res).toMatchObject({ ok: false, reason: 'stage_failed' });
+        expect(res.detail).toContain('gateway_grant_retirement_failed');
+        expect(stageRetirements()).toHaveLength(GATEWAY_GRANT_RETIREMENT_RETRY_ATTEMPTS);
+        expect(attempts.at(-1).decision.shouldRetry).toBe(false);
+        // Stage b never started: the run did not advance past settle().
+        expect(stageStarts().map((p) => p.stageId)).toEqual(['a']);
+        const [attempt] = stageStarts();
+        // The worker's own verdict on the row is overridden, fenced by this
+        // attempt's callback id and run.
+        expect(deps.store.failStageAttemptForGrantRetirement).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            executionId: 'i1',
+            stageCallbackId: attempt.stageCallbackId,
+            orchestratorRunId: claimedRunId(),
+            runtimeError: 'gateway_grant_retirement_failed',
+          }),
+        );
+        // The unretired jti is on META before the run is reported FAILED.
+        expect(order.indexOf(`pending:${grantIdOf(attempt)}`)).toBeGreaterThan(-1);
+        expect(order.indexOf(`pending:${grantIdOf(attempt)}`)).toBeLessThan(
+          order.indexOf('status:FAILED'),
+        );
+        expect(log).toHaveBeenCalledWith(
+          'gateway grant retirement failed after retries',
+          expect.objectContaining({
+            code: 'GATEWAY_GRANT_RETIREMENT_FAILED',
+            metric: 'GatewayGrantRetirementFailed',
+            value: 1,
+            stageId: 'a',
+            error: 'AccessDeniedException',
+          }),
+        );
+        const failed = deps.store.updateExecution.mock.calls
+          .map(([c]) => c)
+          .find((c) => c.status === 'FAILED');
+        expect(failed.failureReason).toContain('gateway_grant_retirement_failed');
+      } finally {
+        log.mockRestore();
+      }
+    },
+  );
+
+  it('records an unretired synchronous grant and fails the run before the next command', async () => {
+    const { Logger } = await import('@aws-lambda-powertools/logger');
+    const log = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
+    ctx.step = retryingStep(ctx);
+    deps.retireGatewayGrant = vi.fn(async () => {
+      throw Object.assign(new Error('denied'), { name: 'AccessDeniedException' });
+    });
+    try {
+      const res = await start();
+      expect(res).toMatchObject({ ok: false, reason: 'gateway_grant_retirement_failed' });
+      const initWs = invokes.find((p) => p.command === 'init-ws-start');
+      expect(deps.store.addPendingGrantRetirements).toHaveBeenCalledExactlyOnceWith({
+        executionId: 'i1',
+        grantIds: [grantIdOf(initWs)],
+      });
+      expect(order.indexOf(`pending:${grantIdOf(initWs)}`)).toBeLessThan(
+        order.indexOf('status:FAILED'),
+      );
+      expect(invokes.map((p) => p.command)).toEqual(['init-ws-start']);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('retires grants META still records as unretired before reporting success', async () => {
+    deps.store.getExecution = vi.fn(async () => ({
+      ...META,
+      pendingGrantRetirements: new Set(['old-jti']),
+    }));
+    expect((await start()).ok).toBe(true);
+    expect(deps.retireGatewayGrant).toHaveBeenCalledWith({
+      grantId: 'old-jti',
+      executionId: 'i1',
+      outcome: 'pending_retry',
+    });
+    expect(deps.store.clearPendingGrantRetirements).toHaveBeenCalledWith({
+      executionId: 'i1',
+      grantIds: ['old-jti'],
+    });
+    expect(order.indexOf('retire:old-jti')).toBeLessThan(order.indexOf('status:SUCCEEDED'));
+  });
+
+  it('fails instead of succeeding while a recorded grant cannot be retired', async () => {
+    const { Logger } = await import('@aws-lambda-powertools/logger');
+    const log = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
+    ctx.step = retryingStep(ctx);
+    deps.store.getExecution = vi.fn(async () => ({
+      ...META,
+      pendingGrantRetirements: new Set(['old-jti']),
+    }));
+    deps.retireGatewayGrant = vi.fn(async ({ grantId }) => {
+      if (grantId === 'old-jti') throw new Error('down');
+      return { retired: true };
+    });
+    try {
+      expect(await start()).toMatchObject({
+        ok: false,
+        reason: 'gateway_grant_retirement_failed',
+      });
+      expect(order).not.toContain('status:SUCCEEDED');
+      expect(deps.store.clearPendingGrantRetirements).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('writes no execution-level retirement at the terminal outcome', async () => {
+    deps.retireGatewayExecution = vi.fn();
+    expect((await start()).ok).toBe(true);
+    deps.invokeRuntime = makeRuntime(ctx, (payload) =>
+      payload.command === 'init-ws-start'
+        ? { ok: false, reason: 'clone_failed' }
+        : okScript(payload),
+    );
+    expect(await start()).toMatchObject({ ok: false, reason: 'init_ws_failed' });
+    expect(deps.retireGatewayExecution).not.toHaveBeenCalled();
+  });
+
+  it('waits past a prior retirement after claiming the run and before signing any grant', async () => {
+    const steps = [];
+    const step = ctx.step;
+    ctx.step = async (name, fn, options) => {
+      steps.push(name);
+      return step(name, fn, options);
+    };
+    await start();
+    expect(deps.awaitGrantIssuance).toHaveBeenCalledExactlyOnceWith('i1');
+    expect(order[0]).toBe('await-issuance');
+    expect(steps.indexOf('await-grant-retirement')).toBe(steps.indexOf('mint-run-id') + 1);
+  });
+
+  it('proceeds when the prior retirement cannot be read', async () => {
+    deps.awaitGrantIssuance = vi.fn(async () => {
+      throw Object.assign(new Error('throttled'), { name: 'ThrottlingException' });
+    });
+    expect((await start()).ok).toBe(true);
+    expect(deps.issueGatewayGrant).toHaveBeenCalled();
+  });
+
+  it('adds no durable step without a grant issuer or a retirement table', async () => {
+    const names = [];
+    const step = ctx.step;
+    ctx.step = async (name, fn, options) => {
+      names.push(name);
+      return step(name, fn, options);
+    };
+    deps.retireGatewayGrant = null;
+    deps.awaitGrantIssuance = null;
+    await start();
+    expect(stageStarts().map(grantIdOf)).toEqual(['unpinned', 'unpinned']);
+    deps.issueGatewayGrant = null;
+    deps.retireGatewayGrant = vi.fn();
+    deps.awaitGrantIssuance = vi.fn();
+    await start();
+    expect(
+      names.some((n) =>
+        /^(await-grant-retirement|grant-id-|retire-grant-|pending-grant-|load-pending-grant)/.test(
+          n,
+        ),
+      ),
+    ).toBe(false);
+    expect(deps.retireGatewayGrant).not.toHaveBeenCalled();
+    expect(deps.awaitGrantIssuance).not.toHaveBeenCalled();
   });
 });

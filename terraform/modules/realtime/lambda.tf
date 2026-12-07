@@ -12,11 +12,13 @@ locals {
   # ws-connection bundles lambda/shared/** via esbuild, but the lambda module
   # only hashes its own source_path. Fold the shared tree into hash_extra so a
   # shared-file change rebuilds the package (same as modules/api/lambda).
-  shared_dir = "${path.module}/../../../lambda/shared"
-  shared_sources_hash = sha256(join("", [
+  # Every bundle also embeds dependencies resolved from the root lockfile.
+  shared_dir         = "${path.module}/../../../lambda/shared"
+  root_lockfile_hash = filesha256("${path.module}/../../../package-lock.json")
+  shared_sources_hash = sha256(join("", concat([
     for f in sort(fileset(local.shared_dir, "**/*.{js,mjs,cjs,json}")) :
     filesha256("${local.shared_dir}/${f}")
-  ]))
+  ], [local.root_lockfile_hash])))
 }
 
 # IAM Role for Lambda functions
@@ -116,6 +118,8 @@ module "connection_lambda" {
   vpc_security_group_ids = local.all_lambdas_in_vpc ? var.vpc_security_group_ids : null
 
   environment_variables = {
+    POWERTOOLS_SDK_UA_APP_ID_DISABLED = "true"
+
     AWS_SDK_UA_APP_ID       = var.aws_sdk_ua_app_id
     POWERTOOLS_SERVICE_NAME = var.powertools_service_name
     POWERTOOLS_LOG_LEVEL    = var.powertools_log_level
@@ -126,6 +130,8 @@ module "connection_lambda" {
   }
 
   depends_on = [aws_iam_role_policy_attachment.lambda_vpc]
+
+  cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
 
 # Message Lambda (handles $default)
@@ -146,6 +152,7 @@ module "message_lambda" {
       ]
     }
   ]
+  hash_extra = local.root_lockfile_hash
 
   create_role = false
   lambda_role = aws_iam_role.lambda.arn
@@ -154,6 +161,8 @@ module "message_lambda" {
   vpc_security_group_ids = local.all_lambdas_in_vpc ? var.vpc_security_group_ids : null
 
   environment_variables = {
+    POWERTOOLS_SDK_UA_APP_ID_DISABLED = "true"
+
     AWS_SDK_UA_APP_ID       = var.aws_sdk_ua_app_id
     POWERTOOLS_SERVICE_NAME = var.powertools_service_name
     POWERTOOLS_LOG_LEVEL    = var.powertools_log_level
@@ -162,6 +171,8 @@ module "message_lambda" {
   }
 
   depends_on = [aws_iam_role_policy_attachment.lambda_vpc]
+
+  cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
 
 # Authorizer Lambda (validates Cognito token)
@@ -182,6 +193,7 @@ module "authorizer_lambda" {
       ]
     }
   ]
+  hash_extra = local.root_lockfile_hash
 
   create_role = false
   lambda_role = aws_iam_role.lambda.arn
@@ -190,6 +202,8 @@ module "authorizer_lambda" {
   vpc_security_group_ids = local.all_lambdas_in_vpc ? var.vpc_security_group_ids : null
 
   environment_variables = {
+    POWERTOOLS_SDK_UA_APP_ID_DISABLED = "true"
+
     AWS_SDK_UA_APP_ID       = var.aws_sdk_ua_app_id
     POWERTOOLS_SERVICE_NAME = var.powertools_service_name
     POWERTOOLS_LOG_LEVEL    = var.powertools_log_level
@@ -198,4 +212,6 @@ module "authorizer_lambda" {
   }
 
   depends_on = [aws_iam_role_policy_attachment.lambda_vpc]
+
+  cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }

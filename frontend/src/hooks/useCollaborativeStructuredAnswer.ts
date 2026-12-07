@@ -52,6 +52,9 @@ export function useCollaborativeStructuredAnswer(
     localRevision,
     flushDocument,
     beforeDisconnect,
+    documentReadOnly,
+    connection,
+    retryNow,
   } = useYjsDocument(docId, userName, generateColor(userName), scopeTargetFor(scope));
 
   const [selections, setSelections] = useState<Map<number, number[]>>(new Map());
@@ -220,13 +223,15 @@ export function useCollaborativeStructuredAnswer(
   );
 
   useAutoSave(getAutoSaveData, autoSaveHandler, [localRevision], {
-    enabled: synced && !!onAutoSave,
+    enabled: synced && !documentReadOnly && !!onAutoSave,
     skipInitial: true,
     resetKey: doc,
     beforeDisconnect,
   });
 
   return {
+    doc,
+    documentReadOnly,
     selections,
     freeTexts,
     setSelection,
@@ -234,6 +239,8 @@ export function useCollaborativeStructuredAnswer(
     getFreeText,
     addContributor,
     synced,
+    connection,
+    retryNow,
     awareness,
     remoteUsers,
     setCursor,

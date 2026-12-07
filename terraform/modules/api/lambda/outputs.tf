@@ -1,7 +1,7 @@
 output "agents_orchestrator_role_arn" {
   description = "ARN of the IAM role for the agents Lambda (most privileged: Neptune + DDB + SSM + AgentCore invoke). Consumed by the api module to wire the agents_lambda created in api/agents.tf."
   value       = aws_iam_role.agents_orchestrator.arn
-  depends_on  = [aws_iam_role_policy.agents_orchestrator]
+  depends_on  = [aws_iam_role_policy.agents_orchestrator, aws_iam_role_policy.stage_role_setting]
 }
 
 output "lambda_security_group_id" {
@@ -264,7 +264,7 @@ output "building_blocks_lambda_name" {
 }
 
 output "seed_blocks_lambda_name" {
-  description = "Name of the one-shot baseline seed Lambda. Invoke via `aws lambda invoke` after deploy; see lambda/seed-blocks/index.js for the payload contract."
+  description = "Name of the seed and release-preparation Lambda used by the post-deploy catalog preparation step."
   value       = module.seed_blocks_lambda.lambda_function_name
 }
 
@@ -300,6 +300,10 @@ output "discussions_lambda_invoke_arn" {
 output "discussions_lambda_name" {
   description = "Name of the discussions Lambda"
   value       = module.discussions_lambda.lambda_function_name
+}
+
+output "intents_lambda_arn" {
+  value = module.intents_lambda.lambda_function_arn
 }
 
 output "intents_lambda_invoke_arn" {
@@ -340,4 +344,28 @@ output "notification_event_bus_name" {
 output "notification_event_bus_arn" {
   description = "Notification event bus ARN, or empty when notification events are disabled"
   value       = one(aws_cloudwatch_event_bus.notifications[*].arn) == null ? "" : one(aws_cloudwatch_event_bus.notifications[*].arn)
+}
+
+output "membership_access_table_name" {
+  value      = var.access_table_name
+  depends_on = [aws_lambda_invocation.membership_copy, aws_iam_role_policy.membership_read]
+}
+
+output "membership_migration_lambda_name" {
+  value = module.membership_migration_lambda.lambda_function_name
+}
+
+output "azure_devops_lambda_arn" {
+  description = "ARN of the azure_devops Lambda function"
+  value       = module.azure_devops_lambda.lambda_function_arn
+}
+
+output "azure_devops_lambda_invoke_arn" {
+  description = "Invoke ARN of the azure_devops Lambda function"
+  value       = module.azure_devops_lambda.lambda_function_invoke_arn
+}
+
+output "azure_devops_lambda_name" {
+  description = "Name of the azure_devops Lambda function"
+  value       = module.azure_devops_lambda.lambda_function_name
 }

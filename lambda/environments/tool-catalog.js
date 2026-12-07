@@ -42,6 +42,9 @@ const VARIABLE_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
 const EXECUTABLE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 const RELATIVE_PATH_PATTERN = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._+/-]+$/;
 const FIXTURE_PATH_PATTERN = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._/-]+$/;
+// Maven and Gradle run on a JVM: their verifier and every environment that
+// selects them need the Java tool installed alongside.
+const JAVA_DEPENDENT_PRESETS = new Set(['maven', 'gradle']);
 
 const exactChecksum = (value, evidenceUrl, algorithm = 'sha256') => ({
   algorithm,
@@ -111,7 +114,7 @@ archive_root="rust-\${TOOL_VERSION}-${triple}"
 components="rustc,rust-std-${triple},cargo,rustfmt-preview"
 mkdir -p "$staging"
 trap 'rm -rf "$staging"' EXIT
-tar -xzf "$TOOL_SOURCE" -C "$staging" \\
+tar -xzf "$TOOL_SOURCE" -C "$staging" --no-same-owner \\
   "$archive_root/install.sh" \\
   "$archive_root/components" \\
   "$archive_root/rust-installer-version" \\
@@ -158,11 +161,11 @@ export const SYSTEM_TOOL_TEMPLATES = [
     category: 'language-sdk',
     publisher: 'The Go project',
     version: archiveVersion({
-      version: '1.24.6',
+      version: '1.27.4',
       distribution: 'Official Go',
       publisher: 'The Go project',
-      url: 'https://go.dev/dl/go1.24.6.linux-arm64.tar.gz',
-      checksum: '124ea6033a8bf98aa9fbab53e58d134905262d45a022af3a90b73320f3c3afd5',
+      url: 'https://go.dev/dl/go1.27.4.linux-arm64.tar.gz',
+      checksum: '3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92',
       checksumEvidenceUrl: 'https://go.dev/dl/?mode=json&include=all',
       preset: 'go',
       executables: [
@@ -179,20 +182,22 @@ export const SYSTEM_TOOL_TEMPLATES = [
     category: 'language-sdk',
     publisher: 'The Rust project',
     version: archiveVersion({
-      version: '1.89.0',
+      version: '1.100.0',
       distribution: 'Official Rust',
       publisher: 'The Rust project',
-      url: 'https://static.rust-lang.org/dist/rust-1.89.0-aarch64-unknown-linux-gnu.tar.gz',
-      checksum: '26d6de84ac59da702aa8c2f903e3c344e3259da02e02ce92ad1c735916b29a4a',
+      url: 'https://static.rust-lang.org/dist/rust-1.100.0-aarch64-unknown-linux-gnu.tar.gz',
+      checksum: '95dabd6b3a6c7114646e067a36f512cbbf03eb09bec8b0dbef454aa2c721c364',
       checksumEvidenceUrl:
-        'https://static.rust-lang.org/dist/rust-1.89.0-aarch64-unknown-linux-gnu.tar.gz.sha256',
+        'https://static.rust-lang.org/dist/rust-1.100.0-aarch64-unknown-linux-gnu.tar.gz.sha256',
       preset: 'rust',
       executables: [
         { name: 'rustc', path: 'bin/rustc' },
         { name: 'cargo', path: 'bin/cargo' },
         { name: 'rustfmt', path: 'bin/rustfmt' },
       ],
-      aptPackages: [{ name: 'build-essential', version: '12.9' }],
+      // An exact version from the core image's Debian release (13, trixie):
+      // a pin from another release cannot be installed on the core.
+      aptPackages: [{ name: 'build-essential', version: '12.12' }],
       installerScript: rustInstaller('aarch64-unknown-linux-gnu'),
     }),
   },
@@ -203,15 +208,15 @@ export const SYSTEM_TOOL_TEMPLATES = [
     category: 'build-tool',
     publisher: 'Apache Software Foundation',
     version: archiveVersion({
-      version: '3.9.11',
+      version: '3.9.16',
       distribution: 'Apache Maven',
       publisher: 'Apache Software Foundation',
-      url: 'https://archive.apache.org/dist/maven/maven-3/3.9.11/binaries/apache-maven-3.9.11-bin.tar.gz',
+      url: 'https://archive.apache.org/dist/maven/maven-3/3.9.16/binaries/apache-maven-3.9.16-bin.tar.gz',
       checksum:
-        'bcfe4fe305c962ace56ac7b5fc7a08b87d5abd8b7e89027ab251069faebee516b0ded8961445d6d91ec1985dfe30f8153268843c89aa392733d1a3ec956c9978',
+        '831a8591fe20c8243b1dbe7d71e3244f31d1665b0804b2e825e38cbbe5ce0cafb8338851f90780735568773e0a6cd07bbec107cda0b896b008b861075358b6f6',
       checksumAlgorithm: 'sha512',
       checksumEvidenceUrl:
-        'https://archive.apache.org/dist/maven/maven-3/3.9.11/binaries/apache-maven-3.9.11-bin.tar.gz.sha512',
+        'https://archive.apache.org/dist/maven/maven-3/3.9.16/binaries/apache-maven-3.9.16-bin.tar.gz.sha512',
       preset: 'maven',
       executables: [{ name: 'mvn', path: 'bin/mvn' }],
       dependencies: ['java'],
@@ -224,12 +229,12 @@ export const SYSTEM_TOOL_TEMPLATES = [
     category: 'build-tool',
     publisher: 'Gradle',
     version: archiveVersion({
-      version: '9.0.0',
+      version: '9.9.3',
       distribution: 'Gradle',
       publisher: 'Gradle',
-      url: 'https://services.gradle.org/distributions/gradle-9.0.0-bin.zip',
-      checksum: '8fad3d78296ca518113f3d29016617c7f9367dc005f932bd9d93bf45ba46072b',
-      checksumEvidenceUrl: 'https://services.gradle.org/distributions/gradle-9.0.0-bin.zip.sha256',
+      url: 'https://services.gradle.org/distributions/gradle-9.9.3-bin.zip',
+      checksum: '4f2135b741f272acc88c168a52202a0a63fceee0cd61ee753da79694cd2b1e4b',
+      checksumEvidenceUrl: 'https://services.gradle.org/distributions/gradle-9.9.3-bin.zip.sha256',
       preset: 'gradle',
       executables: [{ name: 'gradle', path: 'bin/gradle' }],
       dependencies: ['java'],
@@ -250,15 +255,15 @@ const X86_64_TEMPLATE_SOURCES = {
       'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.8%2B9/OpenJDK21U-jdk_x64_linux_hotspot_21.0.8_9.tar.gz.sha256.txt',
   },
   go: {
-    url: 'https://go.dev/dl/go1.24.6.linux-amd64.tar.gz',
-    checksum: 'bbca37cc395c974ffa4893ee35819ad23ebb27426df87af92e93a9ec66ef8712',
+    url: 'https://go.dev/dl/go1.27.4.linux-amd64.tar.gz',
+    checksum: '7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840',
     evidenceUrl: 'https://go.dev/dl/?mode=json&include=all',
   },
   rust: {
-    url: 'https://static.rust-lang.org/dist/rust-1.89.0-x86_64-unknown-linux-gnu.tar.gz',
-    checksum: '542f517d0624cbee516627221482b166bf0ffe5fd560ec32beb778c01f5c99b6',
+    url: 'https://static.rust-lang.org/dist/rust-1.100.0-x86_64-unknown-linux-gnu.tar.gz',
+    checksum: '5fb0a7fff979867975f375e23687d265254ffc4129325351bb611c209519cd0b',
     evidenceUrl:
-      'https://static.rust-lang.org/dist/rust-1.89.0-x86_64-unknown-linux-gnu.tar.gz.sha256',
+      'https://static.rust-lang.org/dist/rust-1.100.0-x86_64-unknown-linux-gnu.tar.gz.sha256',
     installerScript: rustInstaller('x86_64-unknown-linux-gnu'),
   },
   maven: {},
@@ -462,6 +467,10 @@ export const validateToolVersionDefinition = (definition) => {
       if (!TOOL_ID_PATTERN.test(dependency ?? '')) {
         issues.push(issue(`dependencies.${index}`, 'dependency tool id is invalid'));
       }
+    }
+    const preset = definition.verification?.preset;
+    if (JAVA_DEPENDENT_PRESETS.has(preset) && !definition.dependencies?.includes('java')) {
+      issues.push(issue('dependencies', `${preset} tools require the java dependency`));
     }
   }
   validatePackages(definition.aptPackages ?? [], 'aptPackages', issues);
@@ -708,8 +717,8 @@ case "$TOOL_ARCHIVE_FORMAT" in
     done
     cp -a "$source"/. "$TOOL_OUTPUT"/
     ;;
-  tar.gz) tar -xzf "$TOOL_SOURCE" -C "$TOOL_OUTPUT" --strip-components=${stripComponents};;
-  tar.xz) tar -xJf "$TOOL_SOURCE" -C "$TOOL_OUTPUT" --strip-components=${stripComponents};;
+  tar.gz) tar -xzf "$TOOL_SOURCE" -C "$TOOL_OUTPUT" --strip-components=${stripComponents} --no-same-owner;;
+  tar.xz) tar -xJf "$TOOL_SOURCE" -C "$TOOL_OUTPUT" --strip-components=${stripComponents} --no-same-owner;;
   *) printf 'unsupported archive format: %s\\n' "$TOOL_ARCHIVE_FORMAT" >&2; exit 1;;
 esac
 `;

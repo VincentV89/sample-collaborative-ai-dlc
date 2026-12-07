@@ -5,6 +5,7 @@
 // between tabs.
 
 import { useState, useEffect, useCallback } from 'react';
+import { useSpacePermissions } from '@/contexts/SpacePermissionsContext';
 import { useParams, useNavigate, useSearchParams } from 'react-router';
 import { projectsService, type Project } from '@/services/projects';
 import { Button } from '@/components/ui/button';
@@ -21,7 +22,6 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
-import { cn } from '@/lib/utils';
 import { GeneralTab } from '@/components/project-settings/GeneralTab';
 import { MembersTab } from '@/components/project-settings/MembersTab';
 import { AgentTab } from '@/components/project-settings/AgentTab';
@@ -43,16 +43,10 @@ const DEFAULT_TAB: TabId = 'general';
 const isTabId = (value: string | null): value is TabId =>
   value !== null && (TAB_IDS as readonly string[]).includes(value);
 
-const ROLE_BADGE: Record<string, string> = {
-  owner: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20',
-  admin: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/20',
-  member: 'bg-muted text-muted-foreground border-transparent',
-};
-
 const ROLE_LABELS: Record<string, string> = {
   owner: 'Owner',
-  admin: 'Admin',
   member: 'Member',
+  viewer: 'Viewer',
 };
 
 interface SettingsCacheEntry {
@@ -68,6 +62,7 @@ export function clearSettingsCacheForTests() {
 }
 
 export default function ProjectSettings() {
+  const { canManage } = useSpacePermissions();
   const { projectId } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
 
@@ -114,12 +109,25 @@ export default function ProjectSettings() {
   }, [loadProject]);
 
   // Tabs mutate slices of the project (name, models, …) — merge them in
-  // without a full refetch.
-  const applyProjectUpdates = (updates: Partial<Project>) =>
-    setProject((prev) => (prev ? { ...prev, ...updates } : prev));
+  // without a full refetch, and keep the cached copy in step so returning to
+  // settings starts from what was saved here. The cache is written here, not
+  // in the state updater: React may run an updater late or not at all (a save
+  // that finishes after the page has unmounted), and each save is merged onto
+  // the cached copy so saves that finish close together all keep their fields.
+  const applyProjectUpdates = (updates: Partial<Project>) => {
+    const id = project?.id;
+    if (!id) return;
+    const base = settingsCache.get(id)?.data ?? project;
+    settingsCache.set(id, {
+      data: { ...base, ...updates },
+      fetchedAt: settingsCache.get(id)?.fetchedAt ?? Date.now(),
+    });
+    // The route may have moved to another space while the save was in flight.
+    setProject((prev) => (prev && prev.id === id ? { ...prev, ...updates } : prev));
+  };
 
   const userRole = project?.userRole;
-  const canEdit = userRole === 'owner' || userRole === 'admin';
+  const canEdit = canManage ?? userRole === 'owner';
 
   if (!projectId) return <div className="p-6">Space not found</div>;
 
@@ -144,12 +152,15 @@ export default function ProjectSettings() {
             </h1>
             {!canEdit && (
               <p className="mt-0.5 text-sm text-muted-foreground">
-                Only space owners or admins can modify settings.
+                Only Space Owners can modify settings.
               </p>
             )}
           </div>
           {userRole && (
-            <Badge variant="outline" className={cn('ml-auto text-[10px]', ROLE_BADGE[userRole])}>
+            <Badge
+              variant="outline"
+              className="ml-auto border-transparent bg-muted text-[10px] text-muted-foreground"
+            >
               {ROLE_LABELS[userRole]}
             </Badge>
           )}

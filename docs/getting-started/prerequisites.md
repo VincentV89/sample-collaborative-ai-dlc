@@ -107,7 +107,7 @@ The following are optional. Set them up to enable additional features.
 
 Agents authenticate using API keys or a dedicated Bedrock IAM inference role configured through the platform UI. Platform administrators select **Keys** or **IAM** mode in **Admin → Agents → Platform Agent Credentials**; Kiro uses its own API key in either mode.
 
-An agent CLI cannot reach its model until an effective credential is configured — the Bedrock AgentCore runtime has no IAM-role fallback. For API keys, a user can provide a personal credential in **Account Settings**, a space owner/admin can provide a shared credential in **Space Settings → Agent**, or a platform admin can provide a fallback in **Admin → Agents**. Key resolution is independent per provider and follows `personal > space > platform`.
+An agent CLI cannot reach its model until an effective credential is configured — the Bedrock AgentCore runtime has no IAM-role fallback. For API keys, a user can provide a personal credential in **Account Settings**, a Space Owner can provide a shared credential in **Space Settings → Agent**, or a platform admin can provide a fallback in **Admin → Agents**. Key resolution is independent per provider and follows `personal > space > platform`.
 
 ### Kiro CLI API key (required for the Kiro CLI driver)
 
@@ -126,6 +126,10 @@ For Codex, additionally enable access to the OpenAI models (`openai.gpt-5.*`) in
 ### Amazon Bedrock IAM (alternative to a Bedrock API key)
 
 In **IAM** mode, the credential broker assumes a dedicated external inference role and supplies temporary credentials to Claude Code, OpenCode, and Codex. Platform administrators configure a platform connection and optional space overrides; personal Bedrock keys do not apply. The inference account and Region can differ from the deployment. See [Bedrock IAM](../using-the-platform/bedrock-iam.md) for setup, trust policies, and permissions.
+
+### Bedrock gateway (Keys mode through your own gateway)
+
+If your organization routes Bedrock traffic through a gateway that accepts the Bedrock `InvokeModel` API with a Bearer key, set `bedrock_gateway_url`. The **Bedrock Bearer Token** field is then labelled **Bedrock Gateway Key** and takes a gateway key, and Claude Code sends inference to the gateway instead of Amazon Bedrock. OpenCode and Codex cannot use a gateway key. See [Bedrock gateway](../using-the-platform/bedrock-gateway.md) for the requirements and the setup steps, including the order to follow on a deployment that is already in use.
 
 ### Where API keys are stored
 
@@ -186,10 +190,25 @@ automatically. On paths using this authentication, a failure stops deployment
 before apply or retired-task changes. Keep BuildKit enabled: the locked provider's
 legacy builder does not forward this auth session.
 
+### Neptune instance class
+
+The Neptune instance class defaults to `db.t3.medium` and is set with `neptune_instance_class`. The burstable `db.t3.medium` and `db.t4g.medium` classes have 2 vCPUs and 4 GiB of memory; AWS offers them for development and testing, [not for production](https://docs.aws.amazon.com/neptune/latest/userguide/instance-types.html). For production, set a memory-optimized class such as `db.r7g.large` and watch `FreeableMemory` and `BufferCacheHitRatio`.
+
+Setting `neptune_instance_class` to a different class modifies the instance in place. The cluster has a single instance, so the graph database is unavailable for several minutes while it restarts:
+
+- By default the change waits for the cluster's weekly maintenance window, and every plan shows it again until then. Set `neptune_apply_immediately = true` to restart during the apply instead, ideally when no intent is running.
+- The deployment plan check prints a warning for the class change.
+- Keep `neptune_instance_class` set once changed. Removing it returns the instance to `db.t3.medium`, which restarts it again, and does not cancel a change still pending for the maintenance window.
+- To roll back, set the previous class. That restarts the instance again.
+
+Take a manual cluster snapshot before changing the class, because Neptune stores the canonical artifact content.
+
 ### KMS permissions for infrastructure encryption
 
-The example tfvars leaves `kms_key_arn` empty. DynamoDB remains encrypted at rest with the AWS-owned key, and the deployment principal does not need KMS administration permissions.
+The example tfvars leaves `kms_key_arn` empty. DynamoDB remains encrypted at rest with the AWS-owned key, a new Neptune cluster is encrypted with the AWS managed `aws/rds` key, and the deployment principal does not need KMS administration permissions.
 
-To use a customer-managed key for DynamoDB, supply its full key ARN in `kms_key_arn`. The key must be managed outside this Terraform stack. Its key policy must enable IAM authorization for the deployment account (or directly authorize the principals below); an explicit service-principal grant to DynamoDB alone is not sufficient.
+To use a customer-managed key for DynamoDB and a new Neptune cluster, supply its full key ARN in `kms_key_arn`. The key must be managed outside this Terraform stack. Its key policy must enable IAM authorization for the deployment account (or directly authorize the principals below); an explicit service-principal grant to DynamoDB alone is not sufficient.
 
-The deployment principal needs `kms:DescribeKey`, `kms:Encrypt`, `kms:Decrypt`, `kms:ReEncrypt*`, `kms:GenerateDataKey*`, and `kms:CreateGrant` on the key so Terraform can enable encryption and DynamoDB can establish its resource grants. Application roles receive the same key-scoped permissions from this stack only through DynamoDB (`kms:ViaService`), with `kms:CreateGrant` additionally restricted by `kms:GrantIsForAWSResource`. For a cross-account key policy that does not delegate to account IAM, directly authorize both the deployment principal and the generated application role ARNs.
+Neptune fixes encryption when a cluster is created, and changing it would replace the cluster. Terraform therefore leaves an existing cluster's encryption as it is, including a cluster created unencrypted before this setting existed. To encrypt such a cluster, [restore a snapshot of it to a new encrypted cluster](https://docs.aws.amazon.com/neptune/latest/userguide/encrypt.html#encrypt-limitations).
+
+The deployment principal needs `kms:DescribeKey`, `kms:Encrypt`, `kms:Decrypt`, `kms:ReEncrypt*`, `kms:GenerateDataKey*`, and `kms:CreateGrant` on the key so Terraform can enable encryption and DynamoDB and Neptune can establish their resource grants. Application roles receive the same key-scoped permissions from this stack only through DynamoDB (`kms:ViaService`), with `kms:CreateGrant` additionally restricted by `kms:GrantIsForAWSResource`. For a cross-account key policy that does not delegate to account IAM, directly authorize both the deployment principal and the generated application role ARNs.

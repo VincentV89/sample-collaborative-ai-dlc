@@ -3,10 +3,11 @@ import { isIP } from 'node:net';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { WebSocket, WebSocketServer } from 'ws';
 import { docNameFromPath } from './doc-name.js';
-import { requiredScopeForYjsDoc, verifyRealtimeAccess } from './realtime-token.js';
+import { requiredScopeForYjsDoc, verifyRealtimeAccess } from '../shared/realtime-token.js';
 import { routeHeader, verifyRoute } from './cluster.js';
 import { RoomManager } from './rooms.js';
 import { closeConnection, send } from './protocol.js';
+import { createConnectionPermissionCheck } from './permissions.js';
 
 const reject = (socket, code) => {
   if (!socket.destroyed) {
@@ -45,6 +46,8 @@ export const createCollaborationServer = ({
   cluster = null,
   logger = console,
   allowLoopback = false,
+  authorize = null,
+  authorizeMessage = authorize,
 }) => {
   if (enforceScope && !secret) throw new Error('REALTIME_DOC_SECRET is required');
   if (config.clusterEnabled && !cluster) throw new Error('Cluster storage is required');
@@ -188,6 +191,16 @@ export const createCollaborationServer = ({
         sub: identity.sub,
       });
       if (!access.ok && enforceScope) return reject(socket, 403);
+      const permissionTarget = {
+        docName,
+        sub: identity.sub,
+        scope: requiredScopeForYjsDoc(docName),
+      };
+      const checkedAt = Date.now();
+      const permissions = authorize
+        ? await authorize(permissionTarget)
+        : { read: true, write: true };
+      if (!permissions.read) return reject(socket, 403);
       let lease = null;
       if (cluster) {
         const routed = verifyRoute(req.headers['x-yjs-route'], secret, docName, cluster.id);
@@ -205,7 +218,15 @@ export const createCollaborationServer = ({
       if (socket.destroyed || draining) return socket.destroy();
       wss.handleUpgrade(req, socket, head, (conn) => {
         track(conn);
-        rooms.attach(room, conn, access.payload?.exp);
+        const checkPermissions =
+          authorizeMessage &&
+          createConnectionPermissionCheck(
+            authorizeMessage,
+            { ...permissionTarget, spaceId: permissions.spaceId },
+            authorize ? permissions : null,
+            checkedAt,
+          );
+        rooms.attach(room, conn, access.payload?.exp, permissions, checkPermissions);
       });
     } catch (error) {
       rejectedConnections++;

@@ -12,7 +12,7 @@ terraform {
     }
     awscc = {
       source  = "hashicorp/awscc"
-      version = "~> 1.0"
+      version = "~> 1.0, >= 1.103.0"
     }
     time = {
       source  = "hashicorp/time"
@@ -89,12 +89,9 @@ locals {
   dns_suffix              = data.aws_partition.current.dns_suffix
   powertools_service_name = "collaborative-aidlc"
 
-  # Use the existing application release version as the SDK application ID.
-  # Powertools appends ~43 chars to AWS_SDK_UA_APP_ID at import unless the value
-  # already contains "/PTEnv/", which would exceed the SDK's 50-char limit and
-  # log a warning on every SDK call. Remove the suffix once Powertools leaves room.
-  # See https://github.com/aws-powertools/powertools-lambda-typescript/issues/5815
-  aws_sdk_ua_app_id = "Collaborative_AI-DLC-${jsondecode(file("${path.module}/../package.json")).version}/PTEnv/"
+  # Runtime environments set POWERTOOLS_SDK_UA_APP_ID_DISABLED=true so Powertools
+  # preserves this application ID within the AWS SDK's 50-character limit.
+  aws_sdk_ua_app_id = "Collaborative_AI-DLC-${jsondecode(file("${path.module}/../package.json")).version}"
 
   # Bedrock inference may live outside the deployment region (regional API keys
   # or model access). The runtime CLIs and the model picker share this value.
@@ -117,11 +114,12 @@ locals {
   # already-loaded bundles, and leaves operators a working entry point when
   # custom DNS is misconfigured. The canonical origin is first because
   # lambda/shared/response.js falls back to the first entry for unknown origins.
+  # The Vite dev origin is listed only while cors_allow_localhost is true.
   cors_origin_list = distinct(concat(
     ["https://${local.app_domain}"],
     [for a in local.app_aliases : "https://${a}"],
     ["https://${module.frontend.cloudfront_domain_name}"],
-    ["http://localhost:5173"],
+    var.cors_allow_localhost ? ["http://localhost:5173"] : [],
   ))
   cors_allowed_origins = join(",", local.cors_origin_list)
 
@@ -129,11 +127,15 @@ locals {
 
   sso_enabled = var.auth_mode != "local"
 
+  # Infrastructure mappings and connection metadata. Business roles combine this
+  # read-only baseline with UI additions stored independently in DynamoDB.
   sso_role_config = {
     providers = {
       for name, provider in var.sso_providers : name => {
         roleMappings        = provider.role_mappings
         requiredClaimValues = provider.required_claim_values
+        roleClaim           = provider.role_claim
+        displayName         = provider.display_name
       }
     }
   }
@@ -191,15 +193,24 @@ resource "terraform_data" "sso_preconditions" {
       condition = alltrue(flatten([
         for provider in values(var.sso_providers) : [
           for role in keys(provider.role_mappings) :
-          contains(jsondecode(file("${path.module}/../config/platform-roles.json")), role)
+          contains(concat(
+            jsondecode(file("${path.module}/../config/platform-roles.json")),
+            [for entry in jsondecode(file("${path.module}/../lambda/shared/business-role-catalog.json")) : entry.id]
+          ), role)
         ]
       ]))
       error_message = "SSO role mappings may only target roles implemented by this release."
     }
 
     precondition {
-      condition     = length(jsonencode(local.sso_role_config)) <= 3500
-      error_message = "The normalized SSO role configuration exceeds the Lambda environment limit. Reduce provider mappings."
+      condition = alltrue(flatten([
+        for provider in values(var.sso_providers) : [
+          for claims in values(provider.role_mappings) : [
+            for value in claims : (trimspace(value) != "")
+          ]
+        ]
+      ]))
+      error_message = "SSO role mapping values must not be empty or whitespace-only."
     }
   }
 }
@@ -263,6 +274,40 @@ resource "terraform_data" "resiliency_preconditions" {
   }
 }
 
+# The strict custom MCP profile only holds when every path that could hand a
+# custom MCP secret or a direct MCP connection to the runtime is grant-checked:
+# custom tools through the Gateway, MCP secrets through engine-data's broker,
+# and no legacy runtime request shapes left at the broker.
+resource "terraform_data" "runtime_mcp_credentials_preconditions" {
+  count = var.runtime_mcp_credentials == "gateway_only" ? 1 : 0
+
+  lifecycle {
+    precondition {
+      condition     = var.enable_mcp_gateway
+      error_message = "runtime_mcp_credentials = \"gateway_only\" requires enable_mcp_gateway: customer MCP servers are then served only as Gateway targets."
+    }
+    precondition {
+      condition     = var.enable_engine_data
+      error_message = "runtime_mcp_credentials = \"gateway_only\" requires enable_engine_data: the credential broker is what refuses MCP secrets to the runtime."
+    }
+    precondition {
+      condition     = var.enforce_runtime_grants
+      error_message = "runtime_mcp_credentials = \"gateway_only\" requires enforce_runtime_grants: legacy runtime requests must no longer be served."
+    }
+  }
+}
+
+resource "terraform_data" "runtime_grant_preconditions" {
+  count = var.enforce_runtime_grants ? 1 : 0
+
+  lifecycle {
+    precondition {
+      condition     = var.enable_engine_data
+      error_message = "enforce_runtime_grants requires enable_engine_data: there is no Gateway grant to enforce without it."
+    }
+  }
+}
+
 # Certificate first, then the distribution that references it, then the alias
 # records that point at the distribution. Splitting the certificate and the
 # records into different graph positions is what avoids a dependency cycle.
@@ -315,8 +360,14 @@ resource "aws_api_gateway_account" "main" {
 module "networking" {
   source = "./modules/networking"
 
-  project_name = var.project_name
-  environment  = var.environment
+  project_name                      = var.project_name
+  environment                       = var.environment
+  vpc_block_public_access_exclusion = var.vpc_block_public_access_exclusion
+  enable_vpc_flow_logs              = var.enable_vpc_flow_logs
+  iam_role_path                     = var.iam_role_path
+  iam_permissions_boundary_arn      = var.iam_permissions_boundary_arn
+  existing_vpc_id                   = var.existing_vpc_id
+  existing_private_subnet_ids       = var.existing_private_subnet_ids
 }
 
 # Optional AWS WAF web ACLs
@@ -357,6 +408,14 @@ module "auth" {
   waf_enabled             = var.enable_waf
   web_acl_arn             = module.waf.regional_web_acl_arn
 
+  access_token_validity_minutes = var.auth_access_token_validity_minutes
+  id_token_validity_minutes     = var.auth_id_token_validity_minutes
+  refresh_token_validity_hours  = var.auth_refresh_token_validity_hours
+
+  access_table_name = module.dynamodb.access_table_name
+  access_table_arn  = module.dynamodb.access_table_arn
+  kms_key_arn       = var.kms_key_arn
+
   custom_domain                 = var.auth_domain
   custom_domain_active          = var.auth_domain_active
   custom_domain_certificate_arn = var.auth_domain == "" ? "" : terraform_data.auth_parent_dns[var.auth_domain].output
@@ -371,6 +430,7 @@ module "frontend" {
   yjs_alb_dns_name               = module.yjs_server.alb_dns_name
   yjs_alb_arn                    = module.yjs_server.alb_arn
   access_logs_bucket_domain_name = module.s3.access_logs_bucket_domain_name
+  access_logs_bucket_name        = module.s3.access_logs_bucket_name
   api_gateway_domain_name        = module.api.api_gateway_domain_name
   api_gateway_stage_path         = "/${var.environment}"
   websocket_domain_name          = regex("wss://([^/]+)", module.realtime.websocket_api_endpoint)[0]
@@ -442,6 +502,7 @@ resource "terraform_data" "auth_parent_dns" {
 # VPC Endpoints
 module "vpc_endpoints" {
   source = "./modules/networking/vpc-endpoints"
+  count  = var.enable_vpc_gateway_endpoints ? 1 : 0
 
   name_prefix     = "${var.project_name}-${var.environment}"
   vpc_id          = module.networking.vpc_id
@@ -452,6 +513,11 @@ module "vpc_endpoints" {
     Environment = var.environment
     Project     = var.project_name
   }
+}
+
+moved {
+  from = module.vpc_endpoints
+  to   = module.vpc_endpoints[0]
 }
 
 # S3 Data Storage
@@ -489,8 +555,11 @@ module "neptune" {
   name_prefix             = "${var.project_name}-${var.environment}"
   vpc_id                  = module.networking.vpc_id
   vpc_cidr                = module.networking.vpc_cidr_block
+  vpc_cidr_blocks         = module.networking.vpc_cidr_blocks
   private_subnet_ids      = module.networking.private_subnet_ids
-  instance_class          = "db.t3.medium"
+  instance_class          = var.neptune_instance_class
+  apply_immediately       = var.neptune_apply_immediately
+  kms_key_arn             = var.kms_key_arn
   deletion_protection     = var.deletion_protection
   backup_retention_period = var.backup_retention_period
   skip_final_snapshot     = var.skip_final_snapshot
@@ -503,7 +572,12 @@ module "neptune" {
 
 # Lambda CRUD Functions
 module "lambda" {
-  source = "./modules/api/lambda"
+  source               = "./modules/api/lambda"
+  sso_token_lambda_arn = module.auth.sso_token_lambda_arn
+  access_table_name    = module.dynamodb.access_table_name
+  access_table_arn     = module.dynamodb.access_table_arn
+  audit_table_name     = module.dynamodb.audit_table_name
+  audit_table_arn      = module.dynamodb.audit_table_arn
 
   notification_events_enabled = var.notification_events_enabled
   notification_event_bus_name = var.notification_event_bus_name
@@ -550,7 +624,12 @@ module "lambda" {
   yjs_documents_table_arn                  = module.dynamodb.yjs_documents_table_arn
   agentcore_runtime_arn                    = module.agentcore.runtime_arn
   enable_mcp_gateway                       = var.enable_mcp_gateway
+  enable_engine_data                       = var.enable_engine_data
+  enforce_runtime_grants                   = var.enforce_runtime_grants
+  runtime_mcp_credentials                  = var.runtime_mcp_credentials
   gateway_grant_key_arn                    = module.agentcore.gateway_grant_key_arn
+  gateway_grant_retirement_table_name      = module.agentcore.gateway_grant_retirement_table_name
+  gateway_grant_retirement_table_arn       = module.agentcore.gateway_grant_retirement_table_arn
   environment_registry_table_name          = module.dynamodb.environment_registry_table_name
   environment_registry_table_arn           = module.dynamodb.environment_registry_table_arn
   core_image_digest                        = module.agentcore.image_digest
@@ -565,10 +644,13 @@ module "lambda" {
   codecommit_connection_param_name         = module.git.codecommit_connection_param_name
   codecommit_connection_param_arn          = module.git.codecommit_connection_param_arn
   codecommit_external_id                   = module.git.codecommit_external_id
+  gitlab_instance_secrets                  = var.gitlab_instance_secrets
   gitlab_oauth_secret_name                 = module.git.gitlab_oauth_secret_name
   gitlab_oauth_secret_arn                  = module.git.gitlab_oauth_secret_arn
   bitbucket_oauth_secret_name              = module.git.bitbucket_oauth_secret_name
+  azure_devops_oauth_secret_name           = module.git.azure_devops_oauth_secret_name
   bitbucket_oauth_secret_arn               = module.git.bitbucket_oauth_secret_arn
+  azure_devops_oauth_secret_arn            = module.git.azure_devops_oauth_secret_arn
   git_connections_table_name               = module.git.git_connections_table_name
   git_connections_table_arn                = module.git.git_connections_table_arn
   git_provider_connections_table_name      = module.git.git_provider_connections_table_name
@@ -580,6 +662,7 @@ module "lambda" {
   github_redirect_uri                      = "${local.app_url}/github/callback"
   gitlab_redirect_uri                      = "${local.app_url}/gitlab/callback"
   bitbucket_redirect_uri                   = "${local.app_url}/bitbucket/callback"
+  azure_devops_redirect_uri                = "${local.app_url}/azure-devops/callback"
   jira_oauth_secret_name                   = module.git.jira_oauth_secret_name
   jira_oauth_secret_arn                    = module.git.jira_oauth_secret_arn
   jira_redirect_uri                        = "${local.app_url}/trackers/callback/jira-cloud"
@@ -591,6 +674,7 @@ module "lambda" {
   realtime_doc_secret_param_name           = module.realtime.realtime_doc_secret_param_name
   agent_credential_grant_secret_param_arn  = aws_ssm_parameter.agent_credential_grant_secret.arn
   agent_credential_grant_secret_param_name = aws_ssm_parameter.agent_credential_grant_secret.name
+  bedrock_gateway_url                      = var.bedrock_gateway_url
 
   # Discussions feature
   discussion_locks_table_name      = module.dynamodb.discussion_locks_table_name
@@ -605,7 +689,8 @@ module "lambda" {
 
 # API Gateway
 module "api" {
-  source = "./modules/api"
+  source            = "./modules/api"
+  access_table_name = module.lambda.membership_access_table_name
 
   aws_sdk_ua_app_id                        = local.aws_sdk_ua_app_id
   credential_broker_role_arn               = module.lambda.credential_broker_role_arn
@@ -616,6 +701,7 @@ module "api" {
   powertools_log_event                     = var.powertools_log_event
   cognito_user_pool_arn                    = module.auth.user_pool_arn
   waf_enabled                              = var.enable_waf
+  access_log_identity                      = var.api_access_log_identity
   web_acl_arn                              = module.waf.regional_web_acl_arn
   projects_lambda_invoke_arn               = module.lambda.projects_lambda_invoke_arn
   projects_lambda_name                     = module.lambda.projects_lambda_name
@@ -658,7 +744,9 @@ module "api" {
   gitlab_lambda_invoke_arn                 = module.lambda.gitlab_lambda_invoke_arn
   gitlab_lambda_name                       = module.lambda.gitlab_lambda_name
   bitbucket_lambda_invoke_arn              = module.lambda.bitbucket_lambda_invoke_arn
+  azure_devops_lambda_invoke_arn           = module.lambda.azure_devops_lambda_invoke_arn
   bitbucket_lambda_name                    = module.lambda.bitbucket_lambda_name
+  azure_devops_lambda_name                 = module.lambda.azure_devops_lambda_name
   codecommit_lambda_invoke_arn             = module.lambda.codecommit_lambda_invoke_arn
   codecommit_lambda_name                   = module.lambda.codecommit_lambda_name
   source_control_lambda_invoke_arn         = module.lambda.source_control_lambda_invoke_arn
@@ -672,10 +760,13 @@ module "api" {
   agents_lambda_role_arn                   = module.lambda.agents_orchestrator_role_arn
   agentcore_runtime_arn                    = module.agentcore.runtime_arn
   bedrock_region                           = local.bedrock_region
+  bedrock_gateway_url                      = var.bedrock_gateway_url
   agent_credential_grant_secret_param_name = aws_ssm_parameter.agent_credential_grant_secret.name
   v2_executions_table_name                 = module.agentcore.v2_executions_table_name
   environment_registry_table_name          = module.dynamodb.environment_registry_table_name
   runtime_compatibility_version            = module.agentcore.runtime_compatibility_version
+  enable_engine_data                       = var.enable_engine_data
+  runtime_mcp_credentials                  = var.runtime_mcp_credentials
   private_subnet_ids                       = module.networking.private_subnet_ids
   lambda_security_group_ids                = [module.lambda.lambda_security_group_id]
   neptune_endpoint                         = module.neptune.cluster_endpoint
@@ -717,6 +808,11 @@ module "realtime" {
 module "yjs_server" {
   source = "./modules/realtime/yjs-server"
 
+  stage_permissions_function_arn = module.lambda.intents_lambda_arn
+  space_permissions_function_arn = module.lambda.projects_lambda_arn
+  access_table_name              = module.dynamodb.access_table_name
+  access_table_arn               = module.dynamodb.access_table_arn
+
   iam_role_path                = var.iam_role_path
   iam_permissions_boundary_arn = var.iam_permissions_boundary_arn
 
@@ -727,9 +823,10 @@ module "yjs_server" {
   powertools_log_level          = var.powertools_log_level
   aws_region                    = var.aws_region
   docker_build_args             = var.docker_build_args
+  os_packages_epoch             = var.os_packages_epoch
   image_tag                     = var.yjs_image_tag
   vpc_id                        = module.networking.vpc_id
-  private_subnet_ids            = module.networking.private_subnet_ids
+  private_subnet_ids            = module.networking.vpc_origin_subnet_ids
   cognito_user_pool_id          = module.auth.user_pool_id
   cognito_client_id             = module.auth.user_pool_client_id
   realtime_doc_secret_param_arn = module.realtime.realtime_doc_secret_param_arn
@@ -757,28 +854,33 @@ module "agentcore" {
   iam_role_path                = var.iam_role_path
   iam_permissions_boundary_arn = var.iam_permissions_boundary_arn
 
-  aws_sdk_ua_app_id           = local.aws_sdk_ua_app_id
-  project_name                = var.project_name
-  environment                 = var.environment
-  powertools_service_name     = local.powertools_service_name
-  powertools_log_level        = var.powertools_log_level
-  aws_region                  = var.aws_region
-  docker_build_args           = var.docker_build_args
-  image_tag                   = var.agentcore_image_tag
-  build_amd64_image           = var.enable_instances_compute
-  neptune_endpoint            = module.neptune.cluster_endpoint
-  neptune_cluster_resource_id = module.neptune.cluster_resource_id
-  artifacts_bucket_name       = module.s3.artifacts_bucket_name
-  artifacts_bucket_arn        = module.s3.artifacts_bucket_arn
-  blocks_table_name           = module.dynamodb.blocks_table_name
-  blocks_table_arn            = module.dynamodb.blocks_table_arn
-  connections_table_name      = module.dynamodb.connections_table_name
-  connections_table_arn       = module.dynamodb.connections_table_arn
-  websocket_endpoint          = replace(module.realtime.websocket_api_endpoint, "wss://", "https://")
-  websocket_execution_arn     = module.realtime.websocket_execution_arn
-  aidlc_repo_ref              = var.aidlc_repo_ref
-  bedrock_model               = var.bedrock_model
-  bedrock_region              = local.bedrock_region
+  aws_sdk_ua_app_id                          = local.aws_sdk_ua_app_id
+  project_name                               = var.project_name
+  environment                                = var.environment
+  powertools_service_name                    = local.powertools_service_name
+  powertools_log_level                       = var.powertools_log_level
+  aws_region                                 = var.aws_region
+  docker_build_args                          = var.docker_build_args
+  os_packages_epoch                          = var.os_packages_epoch
+  image_tag                                  = var.agentcore_image_tag
+  build_amd64_image                          = var.enable_instances_compute
+  neptune_endpoint                           = module.neptune.cluster_endpoint
+  neptune_cluster_resource_id                = module.neptune.cluster_resource_id
+  artifacts_bucket_name                      = module.s3.artifacts_bucket_name
+  artifacts_bucket_arn                       = module.s3.artifacts_bucket_arn
+  blocks_table_name                          = module.dynamodb.blocks_table_name
+  blocks_table_arn                           = module.dynamodb.blocks_table_arn
+  connections_table_name                     = module.dynamodb.connections_table_name
+  connections_table_arn                      = module.dynamodb.connections_table_arn
+  websocket_endpoint                         = replace(module.realtime.websocket_api_endpoint, "wss://", "https://")
+  websocket_execution_arn                    = module.realtime.websocket_execution_arn
+  aidlc_repo_ref                             = var.aidlc_repo_ref
+  lane_sync_policy                           = var.lane_sync_policy
+  bedrock_model                              = var.bedrock_model
+  bedrock_region                             = local.bedrock_region
+  bedrock_gateway_url                        = var.bedrock_gateway_url
+  bedrock_gateway_disable_content_type_guard = var.bedrock_gateway_disable_content_type_guard
+  bedrock_model_aliases                      = var.bedrock_model_aliases
   # The kiro-cli build shipped in the agentcore image only accepts the "auto"
   # model selector; a concrete model id (e.g. "claude-opus-4.6") is rejected at
   # spawn with `error: Model '...' does not exist. Available models: auto`,
@@ -789,12 +891,23 @@ module "agentcore" {
   kms_key_arn         = var.kms_key_arn
   deletion_protection = var.deletion_protection
   enable_mcp_gateway  = var.enable_mcp_gateway
+  enable_engine_data  = var.enable_engine_data
+  # With enable_engine_data, also strips the runtime role's direct data access.
+  enforce_runtime_grants = var.enforce_runtime_grants
+
+  enable_native_workspace_storage = var.enable_native_workspace_storage
+
+  mcp_gateway_custom_targets = var.mcp_gateway_custom_targets
+  runtime_mcp_credentials    = var.runtime_mcp_credentials
 
   # VPC networking so the runtime's ENIs reach Neptune (private). Subnets are
-  # carved in this VPC in AgentCore-supported AZs; egress via the private NAT route.
+  # carved in this VPC in AgentCore-supported AZs, or taken from an existing
+  # VPC's private subnets; egress via the private NAT route.
   vpc_id                  = module.networking.vpc_id
   vpc_cidr                = module.networking.vpc_cidr_block
+  vpc_cidr_blocks         = module.networking.vpc_cidr_blocks
   private_route_table_ids = module.networking.private_route_table_ids
+  subnet_ids              = var.existing_private_subnet_ids
 
   tags = {
     Environment = var.environment
@@ -816,6 +929,8 @@ module "managed_environments" {
   powertools_log_event          = var.powertools_log_event
   registry_table_name           = module.dynamodb.environment_registry_table_name
   registry_table_arn            = module.dynamodb.environment_registry_table_arn
+  process_table_name            = module.agentcore.v2_executions_table_name
+  process_table_arn             = module.agentcore.v2_executions_table_arn
   kms_key_arn                   = var.kms_key_arn
   core_image_uri                = module.agentcore.ecr_repository_url
   core_image_digest             = module.agentcore.image_digest
@@ -843,6 +958,7 @@ module "managed_environments" {
   instances_allowed_instance_types       = var.instances_allowed_instance_types
   instances_allowed_instance_types_arm64 = var.instances_allowed_instance_types_arm64
   instances_workspace_gib                = var.instances_workspace_gib
+  access_logs_bucket_name                = module.s3.access_logs_bucket_name
 
   tags = {
     Environment = var.environment

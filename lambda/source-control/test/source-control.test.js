@@ -5,6 +5,7 @@ import {
   executeSourceControlOperation,
   isSupportedProvider,
   normalizeProviderSelections,
+  operateForProject,
   validateProjectBindings,
 } from '../index.js';
 
@@ -43,6 +44,9 @@ const ddbWithBinding = {
 describe('source-control project contract', () => {
   it('classifies tracker closure as a project-bound write operation', () => {
     expect(SOURCE_CONTROL_OPERATIONS['close-issue']).toBe('write');
+  });
+  it('classifies unused branch deletion as a project-bound write operation', () => {
+    expect(SOURCE_CONTROL_OPERATIONS['delete-unused-branches']).toBe('write');
   });
 
   it('requires one authentication type per provider', () => {
@@ -131,20 +135,22 @@ describe('source-control project contract', () => {
     expect(result.repositories[0].code).toBe('ROLE_ASSUMPTION_FAILED');
   });
 
-  it('passes STS into CodeCommit runtime operations', async () => {
+  it('routes a CodeCommit operation through its binding and STS', async () => {
     const stsClient = incompleteSts();
     await expect(
-      executeSourceControlOperation({
-        projectId: 'p1',
-        provider: 'codecommit',
-        repo: CODECOMMIT_REPO,
-        operation: 'branches',
-        repos: [{ provider: 'codecommit', repo: CODECOMMIT_REPO }],
-        ddbClient: ddbWithBinding,
-        ssmClient: {},
-        secretsClient: {},
-        stsClient,
-      }),
+      operateForProject(
+        {
+          projectId: 'p1',
+          provider: 'codecommit',
+          repo: CODECOMMIT_REPO,
+          operation: 'branches',
+          ddbClient: ddbWithBinding,
+          ssmClient: {},
+          secretsClient: {},
+          stsClient,
+        },
+        [{ provider: 'codecommit', repo: CODECOMMIT_REPO }],
+      ),
     ).rejects.toMatchObject({ code: 'ROLE_ASSUMPTION_FAILED' });
     expect(stsClient.calls).toHaveLength(1);
   });

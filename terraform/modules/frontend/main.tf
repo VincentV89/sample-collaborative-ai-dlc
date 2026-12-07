@@ -3,6 +3,12 @@
 # =============================================================================
 data "aws_partition" "current" {}
 
+# AWS-managed policy: HSTS, X-Content-Type-Options, X-Frame-Options
+# (SAMEORIGIN), Referrer-Policy and X-XSS-Protection on every response.
+data "aws_cloudfront_response_headers_policy" "security_headers" {
+  name = "Managed-SecurityHeadersPolicy"
+}
+
 locals {
   dns_suffix = data.aws_partition.current.dns_suffix
 }
@@ -31,6 +37,40 @@ resource "aws_s3_bucket_versioning" "frontend" {
   versioning_configuration {
     status = "Enabled"
   }
+}
+
+resource "aws_s3_bucket_logging" "frontend" {
+  bucket        = aws_s3_bucket.frontend.id
+  target_bucket = var.access_logs_bucket_name
+  target_prefix = "s3/frontend/"
+}
+
+# Versioning keeps every overwritten or deleted object. Expire the older
+# versions, the delete markers left without versions, and abandoned multipart
+# uploads; current objects are not affected.
+resource "aws_s3_bucket_lifecycle_configuration" "frontend" {
+  bucket = aws_s3_bucket.frontend.id
+
+  rule {
+    id     = "expire_noncurrent_versions"
+    status = "Enabled"
+
+    filter {}
+
+    noncurrent_version_expiration {
+      noncurrent_days = var.noncurrent_version_expiration_days
+    }
+
+    expiration {
+      expired_object_delete_marker = true
+    }
+
+    abort_incomplete_multipart_upload {
+      days_after_initiation = var.abort_incomplete_multipart_upload_days
+    }
+  }
+
+  depends_on = [aws_s3_bucket_versioning.frontend]
 }
 
 # CloudFront Origin Access Control
@@ -180,6 +220,10 @@ resource "aws_cloudfront_distribution" "frontend" {
     target_origin_id       = "S3-${aws_s3_bucket.frontend.bucket}"
     compress               = true
     viewer_protocol_policy = "redirect-to-https"
+
+    # The application shell must not be framed by another site, and the
+    # browser must keep using HTTPS for this host.
+    response_headers_policy_id = data.aws_cloudfront_response_headers_policy.security_headers.id
 
     # SPA URI rewrite — only applied to the S3 origin so API Gateway errors
     # (e.g. 403 on expired Cognito token) are not rewritten to HTML.

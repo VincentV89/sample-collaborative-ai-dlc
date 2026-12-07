@@ -50,6 +50,8 @@ PERSISTED_AUTH_MODE="local"
 SOURCE=""
 ASSUME_YES="${AIDLC_YES:-0}"
 ALLOW_DOWNGRADE="${AIDLC_ALLOW_DOWNGRADE:-0}"
+REAPPLY=0
+REFRESH_OS_PACKAGES=0
 
 usage() {
     cat <<'EOF'
@@ -74,6 +76,12 @@ Options:
   --include-prereleases        Compatibility option; prereleases are included
   --allow-prerelease           Compatibility option; prereleases are allowed
   --allow-downgrade            Permit an explicit downgrade
+  --reapply                    With update, deploy again when the release is
+                               unchanged, for example after editing the
+                               environment's .tfvars file
+  --refresh-os-packages        With update, deploy again and rebuild the
+                               container images with the distribution's
+                               current OS packages (implies --reapply)
   --yes                        Accept non-secret prompts
 
 Authentication:
@@ -130,6 +138,8 @@ while [[ $# -gt 0 ]]; do
         --yes) ASSUME_YES=1; shift ;;
         --include-prereleases|--allow-prerelease) shift ;;
         --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
+        --reapply) REAPPLY=1; shift ;;
+        --refresh-os-packages) REFRESH_OS_PACKAGES=1; REAPPLY=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -140,6 +150,10 @@ if [[ "$NO_DOMAIN_EXPLICIT" == 1 && "$DOMAIN_OPTION_EXPLICIT" == 1 ]]; then
 fi
 if [[ -n "$VERSION" && -n "$REF" ]]; then
     echo "--version and --ref are mutually exclusive." >&2
+    exit 2
+fi
+if [[ "$REFRESH_OS_PACKAGES" == 1 && "$COMMAND" != "update" ]]; then
+    echo "--refresh-os-packages is only supported with update." >&2
     exit 2
 fi
 
@@ -533,6 +547,9 @@ validate_alias_availability() {
         echo "Warning: could not list CloudFront distributions to check hostname availability; continuing." >&2
         return 0
     fi
+    # AWS CLI v2 pagination prints nothing when the account has no
+    # distributions, so there is nothing to collide with.
+    [[ -n "$distributions" ]] || return 0
     if [[ -n "$checkout" && -d "$checkout/terraform" ]]; then
         current_id="$(terraform -chdir="$checkout/terraform" output -raw cloudfront_distribution_id 2>/dev/null || true)"
     fi
@@ -610,7 +627,11 @@ confirm() {
     local prompt="$1" answer
     [[ "$ASSUME_YES" == 1 ]] && return 0
     read -r -p "$prompt [y/N] " answer
-    [[ "$answer" == "y" || "$answer" == "Y" ]]
+    case "$answer" in
+        [Yy] | [Yy][Ee][Ss]) return 0 ;;
+    esac
+    echo "Cancelled (answer y or yes to continue)." >&2
+    return 1
 }
 
 confirm_destroy() {
@@ -638,19 +659,41 @@ prompt_admin() {
 
 # Validate a password against the Cognito user pool policy defined in
 # terraform/modules/auth/main.tf (minimum_length 12; requires lowercase,
-# uppercase, numbers, and symbols). Keep these rules in sync with that policy.
-validate_password() {
-    local p="$1"
-    [[ ${#p} -ge 12 ]] \
-        && [[ "$p" == *[[:lower:]]* ]] \
-        && [[ "$p" == *[[:upper:]]* ]] \
-        && [[ "$p" == *[[:digit:]]* ]] \
-        && [[ "$p" == *[^[:alnum:]]* ]]
-}
+# uppercase, numbers, and symbols), with the same rules as
+# frontend/src/lib/passwordPolicy.ts. Both are checked against
+# frontend/src/lib/passwordPolicyCases.json; keep the three in sync.
+# The subshell pins LC_ALL=C so the result does not depend on the caller's
+# locale. As in the UI: letters and digits are ASCII only, a symbol is one
+# of the special characters the UI takes from Cognito, the password must not
+# start or end with whitespace (ASCII or the Unicode spaces String.trim()
+# removes), and the length counts UTF-16 code units (UTF-8 continuation
+# bytes are dropped; a 4-byte lead byte counts twice).
+validate_password() (
+    LC_ALL=C
+    local p="$1" i
+    local symbols='^$*.[]{}()?"!@#%&/\,><'"'"':;|_~`=+- '
+    local cont_lo=$'\x80' cont_hi=$'\xbf' four_lo=$'\xf0' four_hi=$'\xf4'
+    local units="${p//[$cont_lo-$cont_hi]/}" astral="${p//[!$four_lo-$four_hi]/}"
+    (( ${#units} + ${#astral} >= 12 )) || return 1
+    [[ "$p" != [[:space:]]* && "$p" != *[[:space:]] ]] || return 1
+    local ws
+    for ws in $'\xc2\xa0' $'\xe1\x9a\x80' $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' \
+        $'\xe2\x80\x83' $'\xe2\x80\x84' $'\xe2\x80\x85' $'\xe2\x80\x86' $'\xe2\x80\x87' \
+        $'\xe2\x80\x88' $'\xe2\x80\x89' $'\xe2\x80\x8a' $'\xe2\x80\xa8' $'\xe2\x80\xa9' \
+        $'\xe2\x80\xaf' $'\xe2\x81\x9f' $'\xe3\x80\x80' $'\xef\xbb\xbf'; do
+        [[ "$p" != "$ws"* && "$p" != *"$ws" ]] || return 1
+    done
+    [[ "$p" == *[a-z]* && "$p" == *[A-Z]* && "$p" == *[0-9]* ]] || return 1
+    for (( i = 0; i < ${#p}; i++ )); do
+        [[ "$symbols" == *"${p:i:1}"* ]] && return 0
+    done
+    return 1
+)
 
 password_policy_hint() {
     echo "Permanent Cognito password must be at least 12 characters and include" >&2
-    echo "lowercase, uppercase, a number, and a symbol." >&2
+    echo "lowercase, uppercase, a number, and a symbol such as ! @ # \$ % ^ & * - _ = + ?," >&2
+    echo "and must not start or end with a space." >&2
 }
 
 prompt_password() {
@@ -826,7 +869,52 @@ tfvars_upsert() {
         sed -i.bak -E "s|^[[:space:]]*${key}[[:space:]]*=.*|${key} = ${escaped_value}|" "$file"
         rm -f "$file.bak"
     else
+        # A last line without a newline would otherwise absorb the assignment.
+        [[ -s "$file" && -n "$(tail -c 1 "$file")" ]] && printf '\n' >> "$file"
         printf '%s = %s\n' "$key" "$value" >> "$file"
+    fi
+}
+
+# Marks a refresh whose deployment has not completed yet, so a retry reuses its
+# epoch instead of rebuilding the images again for a later week.
+OS_PACKAGES_REFRESH_PENDING="$DATA_ROOT/os-packages-refresh.pending"
+
+require_os_packages_epoch_support() {
+    local checkout="$1"
+    grep -q '^variable "os_packages_epoch"' "$checkout/terraform/variables.tf" 2>/dev/null || {
+        echo "The selected release does not support --refresh-os-packages." >&2
+        exit 2
+    }
+}
+
+# Persists the epoch in the environment's tfvars, where both the installer and a
+# direct terraform plan read it. Called only for update --refresh-os-packages.
+refresh_os_packages_epoch() {
+    local tfvars="$CONFIG_ROOT/terraform/environments/$ENVIRONMENT.tfvars" epoch="" started=""
+    local valid_epoch='^[A-Za-z0-9._:-]{1,64}$'
+    if [[ -f "$OS_PACKAGES_REFRESH_PENDING" ]]; then
+        { IFS= read -r epoch; IFS= read -r started; } < "$OS_PACKAGES_REFRESH_PENDING" || true
+        if [[ "$epoch" =~ $valid_epoch ]]; then
+            echo "Resuming the unfinished OS package refresh for epoch $epoch, started ${started:-at an unknown time}."
+            echo "To start a new refresh instead, delete $OS_PACKAGES_REFRESH_PENDING."
+        else
+            echo "Warning: ignoring the invalid OS package refresh marker $OS_PACKAGES_REFRESH_PENDING." >&2
+            epoch=""
+        fi
+    fi
+    if [[ -z "$epoch" ]]; then
+        epoch="$(date -u +%G-W%V)"
+        printf '%s\n%s\n' "$epoch" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$OS_PACKAGES_REFRESH_PENDING"
+    fi
+    tfvars_upsert "$tfvars" os_packages_epoch "$(hcl_string "$epoch")"
+    local image pinned=""
+    for image in agentcore yjs; do
+        if grep -qE "^[[:space:]]*${image}_image_tag[[:space:]]*=[[:space:]]*\"" "$tfvars"; then
+            pinned="${pinned:+$pinned, }$image"
+        fi
+    done
+    if [[ -n "$pinned" ]]; then
+        echo "Warning: the refresh does not rebuild pinned images ($pinned in $tfvars). Remove their *_image_tag variables from it to refresh them." >&2
     fi
 }
 
@@ -873,6 +961,13 @@ aws_environment() {
     if [[ -n "$PROFILE" ]]; then export AWS_PROFILE="$PROFILE"; else unset AWS_PROFILE || true; fi
 }
 
+# Each update runs Terraform in a new checkout; a shared plugin cache keeps the
+# providers from being downloaded again. An existing TF_PLUGIN_CACHE_DIR is kept.
+use_terraform_plugin_cache() {
+    export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-$DATA_ROOT/terraform-plugin-cache}"
+    mkdir -p "$TF_PLUGIN_CACHE_DIR"
+}
+
 terraform_init() {
     local checkout="$1"
     terraform -chdir="$checkout/terraform" init -reconfigure \
@@ -909,10 +1004,24 @@ deploy_v1() {
         protectedTypes.has(item.type) &&
         !(item.type === "aws_dynamodb_table" && /agent[_-]?pool/i.test(item.address))
       );
+      const named = new Set(
+        (process.env.AIDLC_ALLOW_DESTROY || "").split(",").map((address) => address.trim()).filter(Boolean)
+      );
       if (rejected.length) {
-        console.error("Refusing Terraform plan: protected persistent resources would be destroyed:");
-        for (const item of rejected) console.error(`  - ${item.address}`);
-        process.exit(1);
+        const allowed = rejected.every((item) => named.has(item.address));
+        const log = allowed ? console.log : console.error;
+        log(allowed
+          ? "AIDLC_ALLOW_DESTROY names these protected persistent resources; they will be destroyed:"
+          : "Refusing Terraform plan: protected persistent resources would be destroyed:");
+        for (const item of rejected) {
+          const unnamed = named.size && !named.has(item.address) ? ", not named in AIDLC_ALLOW_DESTROY" : "";
+          log(`  - ${item.address} (${item.change.actions.join(", ")}${unnamed})`);
+        }
+        if (!allowed) {
+          const addresses = [...new Set(rejected.map((item) => item.address))].join(",");
+          console.error(`To destroy them on purpose, set AIDLC_ALLOW_DESTROY=\x27${addresses}\x27 for this run.`);
+          process.exit(1);
+        }
       }
     ' "$plan_json"
     rm -f "$plan_json"
@@ -920,12 +1029,27 @@ deploy_v1() {
     rm -f "$plan"
 }
 
+# Prints how long a deployment phase took, so that updates can be compared.
+# Call it as a plain statement: inside `if`, `||` or `&&`, bash ignores errexit
+# in the phase, which would then run past a failure and still print its time.
+timed_phase() {
+    local name="$1" start="$SECONDS" elapsed
+    shift
+    "$@"
+    elapsed=$((SECONDS - start))
+    printf 'Phase %s took %dm%02ds.\n' "$name" $((elapsed / 60)) $((elapsed % 60))
+}
+
+deploy_v2_phase() {
+    local checkout="$1" phase="$2" plan="$3"
+    AIDLC_CONFIG_DIR="$CONFIG_ROOT/terraform" AIDLC_MANAGED_INSTALL=1 \
+        "$checkout/scripts/deploy-terraform.sh" "$ENVIRONMENT" --phase "$phase" --plan-file "$plan"
+}
+
 deploy_v2() {
     local checkout="$1" plan="$2"
-    AIDLC_CONFIG_DIR="$CONFIG_ROOT/terraform" AIDLC_MANAGED_INSTALL=1 \
-        "$checkout/scripts/deploy-terraform.sh" "$ENVIRONMENT" --phase plan --plan-file "$plan"
-    AIDLC_CONFIG_DIR="$CONFIG_ROOT/terraform" AIDLC_MANAGED_INSTALL=1 \
-        "$checkout/scripts/deploy-terraform.sh" "$ENVIRONMENT" --phase apply --plan-file "$plan"
+    timed_phase plan deploy_v2_phase "$checkout" plan "$plan"
+    timed_phase apply deploy_v2_phase "$checkout" apply "$plan"
 }
 
 deploy_frontend() {
@@ -1094,6 +1218,7 @@ install_command() {
         exit 1
     }
     aws_environment
+    use_terraform_plugin_cache
     local checkout plan role plan_id
     select_checkout
     checkout="$TARGET_CHECKOUT"
@@ -1136,6 +1261,7 @@ adopt_command() {
     [[ "$VERSION" == 1.* ]] || { echo "adopt only supports a v1 release" >&2; exit 1; }
     prompt_admin
     aws_environment
+    use_terraform_plugin_cache
     local checkout source_tfvars source_backend
     checkout="$(checkout_release "$VERSION")"
     confirm "Adopt the v1 deployment from $SOURCE?" || exit 1
@@ -1162,27 +1288,34 @@ update_command() {
     require_commands
     load_config
     aws_environment
+    use_terraform_plugin_cache
     local old_checkout old_version old_commit checkout plan cmp plan_id create_local_admin=0
     old_checkout="$(current_checkout)"
     [[ -n "$old_checkout" ]] || { echo "No managed installation. Run install or adopt first." >&2; exit 1; }
     old_version="$(current_version)"
     old_commit="$(git -C "$old_checkout" rev-parse HEAD)"
-    select_checkout
+    timed_phase checkout select_checkout
     checkout="$TARGET_CHECKOUT"
+    [[ "$REFRESH_OS_PACKAGES" == 1 ]] && require_os_packages_epoch_support "$checkout"
     cmp="$(version_cmp "$VERSION" "$old_version")"
     if [[ "$cmp" -lt 0 && "$ALLOW_DOWNGRADE" != 1 ]]; then
         echo "Refusing downgrade from $old_version to $VERSION; pass --allow-downgrade to override." >&2
         exit 1
     fi
+    # Authentication and domain options change the deployment even when the
+    # source does not, so they must not be skipped as a no-op update.
+    local config_changes="$AUTH_MODE_EXPLICIT$SSO_CONFIG_EXPLICIT$APP_DOMAIN_EXPLICIT$APP_DOMAIN_ALIASES_EXPLICIT$ACM_CERTIFICATE_ARN_EXPLICIT$ROUTE53_ZONE_ID_EXPLICIT"
+    # An unchanged release is deployed again only on request: the installer
+    # does not track edits to the environment's tfvars file.
+    local reapply_hint="To deploy it again, for example after editing the .tfvars file, run update --reapply."
     if [[ -n "$REF" ]]; then
-        [[ "$RESOLVED_COMMIT" != "$old_commit" ]] || {
-            echo "Already on $(target_description)."
+        if [[ "$RESOLVED_COMMIT" == "$old_commit" && "$REAPPLY" != 1 && -z "$config_changes" ]]; then
+            echo "Already on $(target_description). $reapply_hint"
             exit 0
-        }
+        fi
     else
-        if [[ "$VERSION" == "$old_version" &&
-              -z "$AUTH_MODE_EXPLICIT$SSO_CONFIG_EXPLICIT$APP_DOMAIN_EXPLICIT$APP_DOMAIN_ALIASES_EXPLICIT$ACM_CERTIFICATE_ARN_EXPLICIT$ROUTE53_ZONE_ID_EXPLICIT" ]]; then
-            echo "Already on AI-DLC v$VERSION."
+        if [[ "$VERSION" == "$old_version" && "$REAPPLY" != 1 && -z "$config_changes" ]]; then
+            echo "Already on AI-DLC v$VERSION. $reapply_hint"
             exit 0
         fi
     fi
@@ -1198,21 +1331,28 @@ update_command() {
         echo "Warning: update is following mutable branch '$REF'."
     fi
     validate_domain_config "$old_checkout"
-    confirm "Update AI-DLC from v$old_version to $(target_description)?" || exit 1
+    if [[ "$REAPPLY" == 1 && "$RESOLVED_COMMIT" == "$old_commit" ]]; then
+        confirm "Deploy $(target_description) again?" || exit 1
+    else
+        confirm "Update AI-DLC from v$old_version to $(target_description)?" || exit 1
+    fi
     configure_environment "$checkout"
+    [[ "$REFRESH_OS_PACKAGES" == 1 ]] && refresh_os_packages_epoch
     plan_id="v$old_version-to-v$VERSION"
     [[ -n "$REF" ]] && plan_id="${REF//\//-}-${RESOLVED_COMMIT:0:12}"
     plan="$DATA_ROOT/plans/$plan_id.tfplan"
     if [[ "${AIDLC_TEST_MODE:-0}" != 1 ]]; then
-        backup_state "$checkout"
+        timed_phase "state backup" backup_state "$checkout"
         if [[ "${VERSION%%.*}" -ge 2 ]]; then deploy_v2 "$checkout" "$plan"; else deploy_v1 "$checkout" "$plan"; fi
         local role="owner"
         [[ "${VERSION%%.*}" -ge 2 ]] && role="platform-admin"
         [[ "$AUTH_MODE" == "sso-only" ]] || configure_administrator "$checkout" "$role" "$create_local_admin"
-        deploy_frontend "$checkout"
+        timed_phase frontend deploy_frontend "$checkout"
     fi
     write_config
     switch_current "$checkout"
+    # The tfvars epoch is deployed, so a later refresh starts a new one.
+    rm -f "$OS_PACKAGES_REFRESH_PENDING"
     print_managed_summary "Update from AI-DLC v$old_version" "$checkout"
 }
 
@@ -1227,6 +1367,7 @@ destroy_command() {
 
     require_destroy_commands
     aws_environment
+    use_terraform_plugin_cache
 
     local checkout version destroy_script
     checkout="$(current_checkout)"

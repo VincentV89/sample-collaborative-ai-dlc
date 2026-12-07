@@ -1,3 +1,4 @@
+import { seedMembership } from '../../../test/seed-membership.js';
 import { beforeAll, beforeEach, afterAll, afterEach, describe, it, expect, vi } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import gremlin from 'gremlin';
@@ -10,6 +11,7 @@ import {
   UpdateCommand,
   DeleteCommand,
   QueryCommand,
+  TransactWriteCommand,
 } from '@aws-sdk/lib-dynamodb';
 import {
   ApiGatewayManagementApiClient,
@@ -21,6 +23,7 @@ import {
 } from '@aws-sdk/client-bedrock-agentcore';
 import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
 import { SSMClient, GetParametersCommand } from '@aws-sdk/client-ssm';
+import { S3Client, PutObjectTaggingCommand, ListObjectVersionsCommand } from '@aws-sdk/client-s3';
 import shared from '../../shared/realtime-token.js';
 import { verifyAgentCredentialGrant } from '../../shared/agent-credential-grants.js';
 
@@ -41,6 +44,7 @@ const apiMock = mockClient(ApiGatewayManagementApiClient);
 const agentcoreMock = mockClient(BedrockAgentCoreClient);
 const lambdaMock = mockClient(LambdaClient);
 const ssmMock = mockClient(SSMClient);
+const s3Mock = mockClient(S3Client);
 let credentialMetadataHandler = null;
 
 // ─── In-memory DynamoDB conditional-write fake for the locks table ───
@@ -85,7 +89,7 @@ const installDdbFake = () => {
   });
   ddbMock.on(GetCommand).callsFake(async (input) => {
     if (input.TableName === PROCESS_TABLE) {
-      const item = processStore.get(input.Key.pk);
+      const item = processStore.get(`${input.Key.pk}/${input.Key.sk}`);
       return item ? { Item: { ...item } } : {};
     }
     if (input.TableName !== LOCKS_TABLE) return {};
@@ -165,6 +169,7 @@ beforeEach(async () => {
   agentcoreMock.reset();
   lambdaMock.reset();
   ssmMock.reset();
+  s3Mock.reset();
   lockStore.clear();
   readStateStore.clear();
   processStore.clear();
@@ -227,18 +232,8 @@ const seedProject = async ({ projectId, sprintId, members = [] }) => {
   }
   for (const { sub, role } of members) {
     await g.addV('User').property('id', sub).property('email', `${sub}@example.com`).next();
-    await g
-      .V()
-      .has('Project', 'id', projectId)
-      .as('p')
-      .V()
-      .has('User', 'id', sub)
-      .as('u')
-      .addE('HAS_MEMBER')
-      .property('role', role)
-      .from_('p')
-      .to('u')
-      .next();
+
+    await seedMembership(projectId, sub, role);
   }
 };
 
@@ -299,8 +294,9 @@ const seedDiscussion = async (sprintId, discussionId, { entityType = 'sprint', c
 
 const seedMessage = async (
   discussionId,
-  sprintId,
+  scopeId,
   { id, content, authorId = MEMBER_SUB, mentions = [], createdAt, updatedAt },
+  scopeProperty = 'sprint_id',
 ) =>
   g
     .V()
@@ -316,7 +312,7 @@ const seedMessage = async (
     .property('created_at', createdAt)
     .property('updated_at', updatedAt || createdAt)
     .property('discussion_id', discussionId)
-    .property('sprint_id', sprintId)
+    .property(scopeProperty, scopeId)
     .as('m')
     .addE('HAS_MESSAGE')
     .from_('d')
@@ -1343,10 +1339,12 @@ describe('intent-scoped discussions', () => {
   // stamps it) + one produced Artifact (Intent --CONTAINS--> Artifact) + one
   // mirrored question gate (Intent --CONTAINS--> Question, as the graph-writer's
   // recordQuestion creates it — id is the gate's humanTaskId, no title prop).
-  const seedIntent = async () => {
+  const seedIntent = async (
+    questions = [{ text: 'Which database?' }, { text: 'Which region?' }],
+  ) => {
     const projectId = randomUUID();
     const intentId = randomUUID();
-    processStore.set(`EXEC#${intentId}`, {
+    processStore.set(`EXEC#${intentId}/META`, {
       pk: `EXEC#${intentId}`,
       sk: 'META',
       projectId,
@@ -1390,7 +1388,7 @@ describe('intent-scoped discussions', () => {
       .addV('Question')
       .property('id', questionId)
       .property('intent_id', intentId)
-      .property('questions', JSON.stringify([{ text: 'Which database?' }]))
+      .property('questions', JSON.stringify(questions))
       .property('structured_answer', '')
       .as('q')
       .addE('CONTAINS')
@@ -1420,6 +1418,40 @@ describe('intent-scoped discussions', () => {
   };
 
   const intentPath = (suffix) => `/api/projects/{projectId}/intents/{intentId}${suffix}`;
+
+  it('keeps discussions readable after demotion but refuses posting, resolution and assistance', async () => {
+    const { projectId, intentId } = await seedIntent();
+    const created = await call('POST', intentPath('/discussions'), {
+      pathParameters: { projectId, intentId },
+      body: { entityType: 'intent' },
+    });
+    expect(created.statusCode).toBe(200);
+    const discussionId = json(created).id;
+    await seedMembership(projectId, MEMBER_SUB, 'viewer');
+    const pathParameters = { projectId, intentId, discussionId, messageId: 'message' };
+    const before = await call('GET', intentPath('/discussions'), { pathParameters });
+    expect(before.statusCode).toBe(200);
+    for (const [method, suffix, body] of [
+      ['POST', '/discussions', { entityType: 'intent' }],
+      ['POST', '/discussions', { entityType: 'question', entityId: 'gate', questionIndex: 1 }],
+      ['POST', '/discussions/{discussionId}/messages', { content: 'change', clientMessageId: 'm' }],
+      ['PUT', '/discussions/{discussionId}', { status: 'resolved' }],
+      ['POST', '/discussions/{discussionId}/assist', { action: 'summarize' }],
+      ['POST', '/discussions/{discussionId}/messages/{messageId}/redact', {}],
+    ]) {
+      const result = await call(method, intentPath(suffix), { pathParameters, body });
+      expect(result.statusCode).toBe(403);
+      expect(json(result).code).toBe('SPACE_WRITE_FORBIDDEN');
+    }
+    expect(json(await call('GET', intentPath('/discussions'), { pathParameters }))).toEqual(
+      json(before),
+    );
+    expect((await call('POST', intentPath('/realtime-token'), { pathParameters })).statusCode).toBe(
+      200,
+    );
+    expect(agentcoreMock.calls()).toHaveLength(0);
+    expect(lockStore.size).toBe(0);
+  });
 
   it('creates + lists an intent-level thread and a per-artifact thread', async () => {
     const { projectId, intentId, artifactId } = await seedIntent();
@@ -1457,11 +1489,14 @@ describe('intent-scoped discussions', () => {
 
   it('creates a question-anchored thread on a mirrored question gate', async () => {
     const { projectId, intentId, questionId } = await seedIntent();
-    // The Question vertex carries no title/name — the client-provided
-    // entityTitle (the question text) is the fallback.
     const created = await call('POST', intentPath('/discussions'), {
       pathParameters: { projectId, intentId },
-      body: { entityType: 'question', entityId: questionId, entityTitle: 'Which database?' },
+      body: {
+        entityType: 'question',
+        entityId: questionId,
+        questionIndex: 0,
+        entityTitle: 'Client fallback',
+      },
     });
     expect(created.statusCode).toBe(200);
     expect(json(created).entityType).toBe('question');
@@ -1471,7 +1506,7 @@ describe('intent-scoped discussions', () => {
     // Idempotent get-or-create: same anchor returns the same thread.
     const again = await call('POST', intentPath('/discussions'), {
       pathParameters: { projectId, intentId },
-      body: { entityType: 'question', entityId: questionId },
+      body: { entityType: 'question', entityId: questionId, questionIndex: 0 },
     });
     expect(again.statusCode).toBe(200);
     expect(json(again).id).toBe(json(created).id);
@@ -1481,9 +1516,213 @@ describe('intent-scoped discussions', () => {
     const { projectId, intentId } = await seedIntent();
     const res = await call('POST', intentPath('/discussions'), {
       pathParameters: { projectId, intentId },
-      body: { entityType: 'question', entityId: 'ht-not-here' },
+      body: { entityType: 'question', entityId: 'ht-not-here', questionIndex: 0 },
     });
     expect(res.statusCode).toBe(404);
+  });
+
+  it('rejects a missing, invalid or out-of-range index without starting a thread', async () => {
+    const { projectId, intentId, questionId } = await seedIntent();
+    const pathParameters = { projectId, intentId };
+    for (const questionIndex of [undefined, null, -1, 0.5, '0', 2]) {
+      const response = await call('POST', intentPath('/discussions'), {
+        pathParameters,
+        body: { entityType: 'question', entityId: questionId, questionIndex },
+      });
+      expect(response.statusCode).toBe(questionIndex === 2 ? 404 : 400);
+    }
+    expect(json(await call('GET', intentPath('/discussions'), { pathParameters }))).toEqual([]);
+  });
+
+  const seedLegacyQuestionDiscussion = async (intentId, questionId) => {
+    await g
+      .V()
+      .has('Intent', 'id', intentId)
+      .as('i')
+      .out('CONTAINS')
+      .has('Question', 'id', questionId)
+      .as('q')
+      .addV('Discussion')
+      .property('id', 'legacy-set')
+      .property('intent_id', intentId)
+      .property('entity_type', 'question')
+      .property('entity_id', questionId)
+      .property('entity_title', 'Which database?')
+      .property('status', 'resolved')
+      .property('resolution_summary', 'Both choices agreed')
+      .property('created_at', NOW.toISOString())
+      .as('d')
+      .addE('HAS_DISCUSSION')
+      .from_('i')
+      .to('d')
+      .select('d')
+      .addE('DISCUSSES')
+      .to('q')
+      .next();
+    await seedMessage(
+      'legacy-set',
+      intentId,
+      {
+        id: 'dm-set-message',
+        content: 'Both choices agreed',
+        createdAt: NOW.toISOString(),
+      },
+      'intent_id',
+    );
+  };
+
+  it('reopens the historical single-question thread with its original history and unread badge', async () => {
+    const { projectId, intentId, questionId } = await seedIntent([{ text: 'Which database?' }]);
+    await seedLegacyQuestionDiscussion(intentId, questionId);
+    const pathParameters = { projectId, intentId };
+    const expected = {
+      id: 'legacy-set',
+      questionIndex: 0,
+      entityTitle: 'Which database?',
+      status: 'resolved',
+      messageCount: 1,
+    };
+    const list = async () =>
+      json(await call('GET', intentPath('/discussions'), { pathParameters }));
+    expect(await list()).toMatchObject([{ ...expected, unreadCount: 1 }]);
+    for (const questionIndex of [0, undefined, 0]) {
+      const result = await call('POST', intentPath('/discussions'), {
+        pathParameters,
+        body: { entityType: 'question', entityId: questionId, questionIndex },
+      });
+      expect(result.statusCode).toBe(200);
+      expect(json(result)).toMatchObject(expected);
+    }
+    expect(await list()).toMatchObject([{ ...expected, unreadCount: 1 }]);
+    const search = await call('GET', intentPath('/discussions/search'), {
+      pathParameters,
+      query: { q: 'Both choices agreed' },
+    });
+    expect(json(search).results).toMatchObject([
+      { discussion: { id: 'legacy-set', questionIndex: 0 }, message: { id: 'dm-set-message' } },
+    ]);
+  });
+
+  it('prefers an existing indexed thread when a single question already has both histories', async () => {
+    const { projectId, intentId, questionId } = await seedIntent([{ text: 'Which database?' }]);
+    const pathParameters = { projectId, intentId };
+    const open = async () =>
+      json(
+        await call('POST', intentPath('/discussions'), {
+          pathParameters,
+          body: { entityType: 'question', entityId: questionId, questionIndex: 0 },
+        }),
+      );
+    const indexed = await open();
+    await seedLegacyQuestionDiscussion(intentId, questionId);
+    expect(await open()).toMatchObject({ id: indexed.id, questionIndex: 0 });
+    const list = json(await call('GET', intentPath('/discussions'), { pathParameters }));
+    expect(list).toHaveLength(2);
+    const legacy = list.find((d) => d.id === 'legacy-set');
+    expect(legacy).toMatchObject({ entityTitle: 'Stage questions', unreadCount: 1 });
+    expect(legacy).not.toHaveProperty('questionIndex');
+    expect(list.find((d) => d.questionIndex === 0)).toMatchObject({
+      id: indexed.id,
+      unreadCount: 0,
+    });
+    // The status filter excludes the indexed thread from the search results.
+    const search = await call('GET', intentPath('/discussions/search'), {
+      pathParameters,
+      query: { q: 'Both choices agreed', status: 'resolved' },
+    });
+    expect(json(search).results[0].discussion).not.toHaveProperty('questionIndex');
+  });
+
+  it('keeps the old set and its unread history separate from both individual questions', async () => {
+    const { projectId, intentId, questionId } = await seedIntent();
+    const stageInstanceId = 'si-legacy';
+    processStore.set(`EXEC#${intentId}/HUMAN#${questionId}`, {
+      humanTaskId: questionId,
+      stageInstanceId,
+    });
+    processStore.set(`EXEC#${intentId}/STAGE#${stageInstanceId}`, {
+      stageInstanceId,
+      stageId: 'requirement',
+    });
+    const pathParameters = { projectId, intentId };
+    const open = (questionIndex) =>
+      call('POST', intentPath('/discussions'), {
+        pathParameters,
+        body: { entityType: 'question', entityId: questionId, questionIndex },
+      });
+    await seedLegacyQuestionDiscussion(intentId, questionId);
+    const second = json(await open(1));
+    const first = json(await open(0));
+    expect(json(await open())).toMatchObject({
+      id: 'legacy-set',
+      status: 'resolved',
+      entityTitle: "Requirement's questions",
+    });
+    expect(json(await open(1)).id).toBe(second.id);
+    const secondMessage = await call('POST', intentPath('/discussions/{discussionId}/messages'), {
+      pathParameters: { ...pathParameters, discussionId: second.id },
+      body: { id: 'dm-eu-region', content: 'Europe' },
+      sub: ADMIN_SUB,
+    });
+    expect(secondMessage.statusCode).toBe(201);
+    const list = json(await call('GET', intentPath('/discussions'), { pathParameters }));
+    expect(list).toHaveLength(3);
+    expect(list).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'legacy-set',
+          entityTitle: "Requirement's questions",
+          resolutionSummary: 'Both choices agreed',
+          unreadCount: 1,
+        }),
+        expect.objectContaining({
+          id: first.id,
+          entityTitle: 'Which database?',
+          questionIndex: 0,
+          unreadCount: 0,
+        }),
+        expect.objectContaining({
+          id: second.id,
+          entityTitle: 'Which region?',
+          questionIndex: 1,
+          unreadCount: 1,
+        }),
+      ]),
+    );
+    const history = await call('GET', intentPath('/discussions/{discussionId}/messages'), {
+      pathParameters: { ...pathParameters, discussionId: 'legacy-set' },
+    });
+    expect(json(history).messages).toMatchObject([{ content: 'Both choices agreed' }]);
+    for (const q of ["Requirement's questions", 'Both choices agreed']) {
+      const search = await call('GET', intentPath('/discussions/search'), {
+        pathParameters,
+        query: { q, status: 'resolved', entityType: 'question' },
+      });
+      expect(json(search).results).toMatchObject([
+        { discussion: { id: 'legacy-set', entityTitle: "Requirement's questions" } },
+      ]);
+    }
+    const reopened = await call('PUT', intentPath('/discussions/{discussionId}'), {
+      pathParameters: { ...pathParameters, discussionId: 'legacy-set' },
+      body: { status: 'open' },
+    });
+    expect(json(reopened)).toMatchObject({
+      status: 'open',
+      entityTitle: "Requirement's questions",
+    });
+    processStore.delete(`EXEC#${intentId}/STAGE#${stageInstanceId}`);
+    expect(json(await open()).entityTitle).toBe('Stage questions');
+    const marked = await call('PUT', intentPath('/discussions/{discussionId}/read'), {
+      pathParameters: { ...pathParameters, discussionId: second.id },
+      body: { lastReadAt: json(secondMessage).createdAt, lastReadMessageId: 'dm-eu-region' },
+    });
+    expect(marked.statusCode).toBe(200);
+    const afterRead = json(await call('GET', intentPath('/discussions'), { pathParameters }));
+    expect(Object.fromEntries(afterRead.map((d) => [d.id, d.unreadCount]))).toEqual({
+      'legacy-set': 1,
+      [first.id]: 0,
+      [second.id]: 0,
+    });
   });
 
   it('creates a thread anchored on a derived item (Artifact --HAS_ITEM--> Story)', async () => {
@@ -1737,6 +1976,373 @@ describe('intent-scoped discussions', () => {
     }
   });
 
+  describe('attachments in intent messages and Quorum', () => {
+    it('reads only attachment identities, excluding text-only and redacted messages in the graph', async () => {
+      const { fetchDiscussionAttachmentMessages } = await import('../data-access.js');
+      await g
+        .addV('Discussion')
+        .property('id', 'attachment-projection')
+        .property('intent_id', 'i1')
+        .next();
+      for (const [id, redacted] of [
+        ['shared', undefined],
+        ['hidden-string', 'true'],
+        ['hidden-boolean', true],
+        ['text-only', undefined],
+      ]) {
+        await seedMessage(
+          'attachment-projection',
+          'i1',
+          { id, content: 'long body '.repeat(1000) },
+          'intent_id',
+        );
+        let message = g.V().has('DiscussionMessage', 'id', id);
+        if (id !== 'text-only')
+          message = message.property(
+            'attachments',
+            JSON.stringify([{ kind: 'artifact', artifactId: 'a1', versionId: 'v1' }]),
+          );
+        if (redacted !== undefined) message = message.property('redacted', redacted);
+        await message.next();
+      }
+      const rows = await fetchDiscussionAttachmentMessages(g, 'i1', 'attachment-projection');
+      expect(rows).toHaveLength(1);
+      expect([...rows[0].keys()].toSorted()).toEqual(['attachments', 'id']);
+      expect(rows[0].get('id')).toEqual(['shared']);
+      expect(
+        await fetchDiscussionAttachmentMessages(g, 'another-intent', 'attachment-projection'),
+      ).toEqual([]);
+    });
+    beforeEach(() => {
+      vi.stubEnv('ARTIFACTS_BUCKET', 'discussion-files');
+      s3Mock.on(PutObjectTaggingCommand).resolves({});
+      s3Mock.on(ListObjectVersionsCommand).resolves({ Versions: [], DeleteMarkers: [] });
+      // Persist transaction writes for the HTTP/graph path. The shared store suite
+      // separately exercises conditional transactions with a compare-and-swap fake.
+      ddbMock.on(TransactWriteCommand).callsFake(async ({ TransactItems }) => {
+        for (const { Put } of TransactItems) {
+          if (Put) processStore.set(`${Put.Item.pk}/${Put.Item.sk}`, structuredClone(Put.Item));
+        }
+        return {};
+      });
+      agentcoreMock.on(InvokeAgentRuntimeCommand).resolves({
+        response: { transformToString: async () => JSON.stringify({ ok: true, accepted: true }) },
+      });
+    });
+
+    const openThread = async () => {
+      const seeded = await seedIntent();
+      const response = await call('POST', intentPath('/discussions'), {
+        pathParameters: seeded,
+        body: { entityType: 'intent' },
+      });
+      expect(response.statusCode).toBe(200);
+      return { ...seeded, discussionId: json(response).id };
+    };
+
+    const prepareFile = async () => {
+      const path = await openThread();
+      const attachmentId = randomUUID();
+      const file = {
+        attachmentId,
+        filename: 'notes.pdf',
+        mimeType: 'application/pdf',
+        extension: '.pdf',
+        size: 10,
+        status: 'ready',
+        references: 0,
+        uploadedBy: MEMBER_SUB,
+        uploadedAt: NOW.toISOString(),
+        abandonedAt: new Date('2100-01-01').getTime(),
+        s3Key: `discussion-attachments/committed/${path.intentId}/${path.discussionId}/${attachmentId}.pdf`,
+        s3VersionId: 'committed-v1',
+      };
+      const recordKey = `EXEC#${path.intentId}/DISCUSSION_ATTACHMENTS#${path.discussionId}`;
+      processStore.set(recordKey, {
+        pk: `EXEC#${path.intentId}`,
+        sk: `DISCUSSION_ATTACHMENTS#${path.discussionId}`,
+        projectId: path.projectId,
+        intentId: path.intentId,
+        discussionId: path.discussionId,
+        revision: 1,
+        files: [file],
+      });
+      const body = {
+        id: 'dm-files-message',
+        content: '',
+        mentions: [ADMIN_SUB],
+        attachments: [{ kind: 'file', attachmentId, versionId: 'committed-v1' }],
+      };
+      return { path, body, file, recordKey };
+    };
+
+    const shareFile = async () => {
+      const { path, body, file, recordKey } = await prepareFile();
+      const response = await call('POST', intentPath('/discussions/{discussionId}/messages'), {
+        pathParameters: path,
+        body,
+      });
+      expect(response.statusCode).toBe(201);
+      return { path, body, file, recordKey, message: json(response) };
+    };
+
+    const ask = (path, requestId = 'assist-with-files') =>
+      call('POST', intentPath('/discussions/{discussionId}/assist'), {
+        pathParameters: path,
+        body: { requestId, command: 'ask', agentCli: 'kiro' },
+      });
+
+    const lastPayload = () =>
+      JSON.parse(
+        Buffer.from(
+          agentcoreMock.commandCalls(InvokeAgentRuntimeCommand).at(-1).args[0].input.payload,
+        ).toString('utf8'),
+      );
+
+    it('persists file-only messages, retains once, and echoes retries without duplicate notifications', async () => {
+      vi.stubEnv('CONNECTIONS_TABLE', CONNECTIONS_TABLE);
+      vi.stubEnv('WEBSOCKET_ENDPOINT', 'https://ws.example.com');
+      connectionItems = [
+        { connectionId: 'admin-connection', userId: ADMIN_SUB, tokenExp: nowSec() + 3600 },
+      ];
+      const { path, body, file, recordKey, message } = await shareFile();
+      expect(message).toMatchObject({
+        content: '',
+        attachments: [{ ...body.attachments[0], filename: 'notes.pdf' }],
+      });
+      expect(message.attachments[0]).not.toHaveProperty('s3Key');
+      const claimKey = `EXEC#${path.intentId}/DISCUSSION_FILES#${path.discussionId}#${body.id}`;
+      expect(processStore.get(claimKey).state).toBe('complete');
+      expect(processStore.get(recordKey).files[0]).toMatchObject({
+        references: 1,
+        published: true,
+      });
+      expect(s3Mock.commandCalls(PutObjectTaggingCommand)[0].args[0].input).toMatchObject({
+        Key: file.s3Key,
+        VersionId: file.s3VersionId,
+        Tagging: { TagSet: [{ Key: 'retention', Value: 'retained' }] },
+      });
+      const notifications = apiMock
+        .commandCalls(PostToConnectionCommand)
+        .map((entry) => JSON.parse(entry.args[0].input.Data.toString()));
+      expect(notifications).toContainEqual(
+        expect.objectContaining({
+          type: 'discussion.mention',
+          excerpt: 'notes.pdf',
+        }),
+      );
+      const sends = notifications.length;
+      for (const forgetGuard of [false, true]) {
+        if (forgetGuard) lockStore.delete(`msg:${path.discussionId}:${body.id}`);
+        const response = await call('POST', intentPath('/discussions/{discussionId}/messages'), {
+          pathParameters: path,
+          body,
+        });
+        expect(response.statusCode).toBe(200);
+        expect(json(response).attachments).toEqual(message.attachments);
+      }
+      expect(processStore.get(recordKey).files[0].references).toBe(1);
+      expect(s3Mock.commandCalls(PutObjectTaggingCommand)).toHaveLength(1);
+      expect(apiMock.commandCalls(PostToConnectionCommand)).toHaveLength(sends);
+      const messages = json(
+        await call('GET', intentPath('/discussions/{discussionId}/messages'), {
+          pathParameters: path,
+        }),
+      ).messages;
+      expect(messages).toHaveLength(1);
+    });
+
+    it('rejects a reused message ID with different attachments even after the guard expires', async () => {
+      const { path, body, file, recordKey } = await shareFile();
+      const otherAttachmentId = randomUUID();
+      processStore.get(recordKey).files.push({
+        ...file,
+        attachmentId: otherAttachmentId,
+        s3Key: file.s3Key.replace(file.attachmentId, otherAttachmentId),
+      });
+      for (const forgetGuard of [false, true]) {
+        if (forgetGuard) lockStore.delete(`msg:${path.discussionId}:${body.id}`);
+        const response = await call('POST', intentPath('/discussions/{discussionId}/messages'), {
+          pathParameters: path,
+          body: {
+            ...body,
+            attachments: [{ ...body.attachments[0], attachmentId: otherAttachmentId }],
+          },
+        });
+        expect(response.statusCode).toBe(409);
+        expect(json(response).reason).toBe('duplicate_message_id');
+      }
+    });
+
+    it('retries the same message after a failed file publication and expired send lock', async () => {
+      const { path, body, file, recordKey } = await prepareFile();
+      s3Mock.on(PutObjectTaggingCommand).rejectsOnce(new Error('S3 temporarily unavailable'));
+      const failed = await call('POST', intentPath('/discussions/{discussionId}/messages'), {
+        pathParameters: path,
+        body,
+      });
+      expect(failed.statusCode).toBe(500);
+      expect(processStore.get(recordKey).files[0]).toMatchObject({
+        references: 1,
+        status: 'ready',
+      });
+      s3Mock.on(PutObjectTaggingCommand).resolves({});
+      lockStore.get(`msg:${path.discussionId}:${body.id}`).expiresAt = nowSec() - 1;
+      const sent = await call('POST', intentPath('/discussions/{discussionId}/messages'), {
+        pathParameters: path,
+        body,
+      });
+      expect(sent.statusCode).toBe(201);
+      expect(json(sent).attachments).toEqual([
+        expect.objectContaining({ attachmentId: file.attachmentId }),
+      ]);
+    });
+
+    it('dispatches retained files with their exact version and originating message', async () => {
+      const { path, file, body } = await shareFile();
+      expect((await ask(path)).statusCode).toBe(202);
+      expect(lastPayload()).toMatchObject({
+        command: 'discussion-assist-files-start',
+        discussionFileContext: {
+          files: [
+            { attachmentId: file.attachmentId, s3VersionId: file.s3VersionId, messageId: body.id },
+          ],
+          omitted: [],
+          hasArtifactReferences: false,
+        },
+      });
+    });
+
+    it('preserves every message association when a file is shared more than once', async () => {
+      const { path, body, file } = await shareFile();
+      const second = await call('POST', intentPath('/discussions/{discussionId}/messages'), {
+        pathParameters: path,
+        body: { ...body, id: 'dm-second-file-share' },
+      });
+      expect(second.statusCode).toBe(201);
+      expect((await ask(path)).statusCode).toBe(202);
+      const files = lastPayload().discussionFileContext.files;
+      expect(files).toHaveLength(1);
+      expect(files[0].attachmentId).toBe(file.attachmentId);
+      expect(files[0].messageIds.sort()).toEqual([body.id, 'dm-second-file-share'].sort());
+    });
+
+    it('uses attachment-aware dispatch for missing files so Quorum can report the omission', async () => {
+      const { path, recordKey } = await shareFile();
+      processStore.delete(recordKey);
+      expect((await ask(path)).statusCode).toBe(202);
+      expect(lastPayload()).toMatchObject({
+        command: 'discussion-assist-files-start',
+        discussionFileContext: { files: [], omitted: ['notes.pdf'] },
+      });
+    });
+
+    it('uses attachment-aware dispatch for artifact-only messages and preserves their pinned version', async () => {
+      const path = await openThread();
+      const pinnedResponse = await call(
+        'POST',
+        intentPath('/discussions/{discussionId}/artifact-references'),
+        {
+          pathParameters: path,
+          body: { artifactId: path.artifactId, versionId: 'current' },
+        },
+      );
+      expect(pinnedResponse.statusCode).toBe(200);
+      const pinned = json(pinnedResponse);
+      expect(pinned.versionId).not.toBe('current');
+      const posted = await call('POST', intentPath('/discussions/{discussionId}/messages'), {
+        pathParameters: path,
+        body: { id: 'dm-artifact-message', attachments: [pinned] },
+      });
+      expect(posted.statusCode).toBe(201);
+      expect(json(posted).attachments).toEqual([pinned]);
+      expect((await ask(path)).statusCode).toBe(202);
+      expect(lastPayload()).toMatchObject({
+        command: 'discussion-assist-files-start',
+        discussionFileContext: { files: [], omitted: [], hasArtifactReferences: true },
+      });
+    });
+
+    it('ignores attachments on redacted messages', async () => {
+      const { path, body } = await shareFile();
+      const redacted = await call(
+        'POST',
+        intentPath('/discussions/{discussionId}/messages/{messageId}/redact'),
+        {
+          pathParameters: { ...path, messageId: body.id },
+          sub: ADMIN_SUB,
+        },
+      );
+      expect(redacted.statusCode).toBe(200);
+      expect((await ask(path)).statusCode).toBe(202);
+      expect(lastPayload()).toMatchObject({
+        command: 'discussion-assist-start',
+        discussionFileContext: { files: [], omitted: [], hasArtifactReferences: false },
+      });
+    });
+
+    it('fails the persisted Quorum message without invoking a runtime when the intent is being deleted', async () => {
+      const { path } = await shareFile();
+      processStore.get(`EXEC#${path.intentId}/META`).discussionAttachmentsClosed = true;
+      const response = await ask(path);
+      expect(response.statusCode).toBe(202);
+      expect(json(response).message.assistStatus).toBe('failed');
+      expect(json(response).message.content).toContain('intent is being deleted');
+      expect(agentcoreMock.commandCalls(InvokeAgentRuntimeCommand)).toHaveLength(0);
+    });
+
+    it.each(['response', 'exception'])(
+      'explains unsupported runtimes (%s) and retries the same Quorum message',
+      async (mode) => {
+        const { path } = await shareFile();
+        if (mode === 'exception') {
+          agentcoreMock.on(InvokeAgentRuntimeCommand).rejects(
+            Object.assign(new Error('Received error (400) from runtime.'), {
+              name: 'RuntimeClientError',
+            }),
+          );
+        } else {
+          agentcoreMock.on(InvokeAgentRuntimeCommand).resolves({
+            response: {
+              transformToString: async () =>
+                JSON.stringify({ error: 'Unknown command: discussion-assist-files-start' }),
+            },
+          });
+        }
+        const failed = json(await ask(path)).message;
+        expect(failed.assistStatus).toBe('failed');
+        expect(failed.content).toContain('updated runtime environment');
+        const stored = json(
+          await call('GET', intentPath('/discussions/{discussionId}/messages'), {
+            pathParameters: path,
+          }),
+        ).messages.find((message) => message.id === failed.id);
+        expect(stored).toMatchObject({ assistStatus: 'failed', content: failed.content });
+        agentcoreMock.on(InvokeAgentRuntimeCommand).resolves({
+          response: { transformToString: async () => JSON.stringify({ ok: true, accepted: true }) },
+        });
+        const retried = json(await ask(path)).message;
+        expect(retried).toMatchObject({ id: failed.id, assistStatus: 'running' });
+        expect(lastPayload().command).toBe('discussion-assist-files-start');
+      },
+    );
+
+    it.each([{ ok: false, reason: 'runtime busy' }, { error: 'unavailable' }])(
+      'marks rejected runtime responses failed (%j)',
+      async (result) => {
+        const { path } = await shareFile();
+        agentcoreMock.on(InvokeAgentRuntimeCommand).resolves({
+          response: { transformToString: async () => JSON.stringify(result) },
+        });
+        const response = await ask(path);
+        expect(response.statusCode).toBe(202);
+        expect(json(response).message.assistStatus).toBe('failed');
+        if (result.reason) expect(json(response).message.content).toContain('Reason: runtime busy');
+        expect(json(response).message.content).not.toContain('updated runtime environment');
+      },
+    );
+  });
+
   it('starts Quorum assist on an intent thread and invokes AgentCore with the discussion session', async () => {
     agentcoreMock.on(InvokeAgentRuntimeCommand).resolves({
       response: { transformToString: async () => JSON.stringify({ ok: true, accepted: true }) },
@@ -1755,7 +2361,7 @@ describe('intent-scoped discussions', () => {
       },
     });
     const { projectId, intentId } = await seedIntent();
-    processStore.set(`EXEC#${intentId}`, {
+    processStore.set(`EXEC#${intentId}/META`, {
       pk: `EXEC#${intentId}`,
       sk: 'META',
       projectId,
@@ -1826,6 +2432,7 @@ describe('intent-scoped discussions', () => {
       },
     });
     expect(typeof payload.agentCredentialGrant).toBe('string');
+    expect(payload.agentSandbox).toMatchObject({ enabled: false });
     expect(payload).not.toHaveProperty('gatewayGrant');
     expect(JSON.stringify(payload)).not.toContain(forbiddenCredentialValue);
 
@@ -1866,7 +2473,7 @@ describe('intent-scoped discussions', () => {
     }
     expect(issuer).toHaveBeenCalledWith(
       { mode: 'discussion', projectId, intentId, executionId: intentId },
-      { ttlSeconds: 300 },
+      { ttlSeconds: 600 },
     );
     const calls = agentcoreMock.commandCalls(InvokeAgentRuntimeCommand);
     const payload = JSON.parse(Buffer.from(calls.at(-1).args[0].input.payload).toString('utf8'));
@@ -1878,7 +2485,7 @@ describe('intent-scoped discussions', () => {
       response: { transformToString: async () => JSON.stringify({ ok: true, accepted: true }) },
     });
     const { projectId, intentId } = await seedIntent();
-    processStore.set(`EXEC#${intentId}`, {
+    processStore.set(`EXEC#${intentId}/META`, {
       projectId,
       status: 'RUNNING',
       agentCli: 'kiro',
@@ -1927,7 +2534,7 @@ describe('intent-scoped discussions', () => {
 
   it('requires an explicit CLI for a DRAFT assist before creating a Quorum message', async () => {
     const { projectId, intentId } = await seedIntent();
-    processStore.set(`EXEC#${intentId}`, {
+    processStore.set(`EXEC#${intentId}/META`, {
       projectId,
       status: 'DRAFT',
       agentCli: null,

@@ -16,6 +16,9 @@ output "cluster_resource_id" {
 output "cluster_endpoint" {
   description = "Neptune cluster endpoint"
   value       = aws_neptune_cluster.main.endpoint
+  # The cluster endpoint exists before any instance serves it. Apply-time
+  # invocations (the membership copy) must not reach it before the writer does.
+  depends_on = [aws_neptune_cluster_instance.main]
 }
 
 output "cluster_reader_endpoint" {
@@ -31,4 +34,9 @@ output "cluster_port" {
 output "security_group_id" {
   description = "Neptune security group ID"
   value       = aws_security_group.neptune.id
+}
+
+output "instance_class" {
+  description = "Neptune instance class managed by Terraform"
+  value       = aws_neptune_cluster_instance.main.instance_class
 }

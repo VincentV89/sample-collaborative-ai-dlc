@@ -21,9 +21,26 @@ import {
 import { sha256 } from '../blocks.js';
 import { parseFrontmatter } from '../frontmatter.js';
 import { canonicalJson } from '../workflow-checkpoint.js';
-import { countAuthored, legacyReleaseBundle } from './fixtures/legacy-release.js';
+import { validateStagePolicies } from '../stage-responsibilities.js';
+import { DEFAULT_STAGE_PERMISSIONS } from '../stage-responsibility-defaults.js';
+import {
+  countAuthored,
+  legacyReleaseBundle,
+  withoutStageResponsibilities,
+} from './fixtures/legacy-release.js';
 
-const PROFILES = Object.freeze(['current-stable', 'v2.6.18', 'v2.7.0', 'v2.8.2', 'v2.9.0']);
+const PROFILES = Object.freeze([
+  'current-stable',
+  'v2.6.18',
+  'v2.7.0',
+  'v2.8.2',
+  'v2.9.0',
+  'v2.11.0',
+  'v2.11.1',
+  'v2.11.3',
+  'v2.11.4',
+  'v2.11.5',
+]);
 
 // Catalog digests every vendored fixture maps to under importer revision 2.
 // A mapper change that alters any of them is an importer semantics change:
@@ -46,8 +63,62 @@ const CATALOG_GOLDENS = Object.freeze({
     'v2.7.0': '0f3d5f6b898ac5f92bd9cfb142781081b0480f418de61eb755a1dd75a3f13b1a',
     'v2.8.2': '11268485c203bdbc0b1253ab09af9b97ac3dab428fb24b8c515cfa9d0900b96a',
     'v2.9.0': 'fdb354d35b4f207fa81df92bf6230fb97be1e90e5b56e669b5dc2135fc30bd0b',
+    'v2.11.0': 'c289301158ffb6f6ad002d14af637f61bbec1997ed7eef0668d3649fdf3da58f',
+    'v2.11.1': '4e7b502baabd3b717e98b8c0b6f7ecd559ebde1394156c8daf5dcda1d8346104',
+  }),
+  // Revision 4 adds the 2.11.3 frontmatter normalization. It leaves earlier
+  // release catalogs byte-identical and makes the previously malformed 2.11.3
+  // requirements-analysis stage importable.
+  4: Object.freeze({
+    'current-stable': 'e755d11af6ac83b558c93367e66760a2422bb90a90101e71fdc783542456cdf6',
+    'v2.6.18': 'c96da502d523da21a2e19c661908c8dce43ddfe1f1dc95c36a50c89488f4f974',
+    'v2.7.0': '0f3d5f6b898ac5f92bd9cfb142781081b0480f418de61eb755a1dd75a3f13b1a',
+    'v2.8.2': '11268485c203bdbc0b1253ab09af9b97ac3dab428fb24b8c515cfa9d0900b96a',
+    'v2.9.0': 'fdb354d35b4f207fa81df92bf6230fb97be1e90e5b56e669b5dc2135fc30bd0b',
+    'v2.11.0': 'c289301158ffb6f6ad002d14af637f61bbec1997ed7eef0668d3649fdf3da58f',
+    'v2.11.1': '4e7b502baabd3b717e98b8c0b6f7ecd559ebde1394156c8daf5dcda1d8346104',
+    'v2.11.3': '811faa9795d2b2cd760380bb1d51f0cad7cfcf39a72951922ad1cdb24bb1e5fb',
+  }),
+  // Revision 5 changes the dependency closure, not the mappers: every catalog
+  // is unchanged, and only 2.11.3's recorded compatibility evidence differs.
+  // 2.11.4 and 2.11.5 are first imported at this revision.
+  5: Object.freeze({
+    'current-stable': 'e755d11af6ac83b558c93367e66760a2422bb90a90101e71fdc783542456cdf6',
+    'v2.6.18': 'c96da502d523da21a2e19c661908c8dce43ddfe1f1dc95c36a50c89488f4f974',
+    'v2.7.0': '0f3d5f6b898ac5f92bd9cfb142781081b0480f418de61eb755a1dd75a3f13b1a',
+    'v2.8.2': '11268485c203bdbc0b1253ab09af9b97ac3dab428fb24b8c515cfa9d0900b96a',
+    'v2.9.0': 'fdb354d35b4f207fa81df92bf6230fb97be1e90e5b56e669b5dc2135fc30bd0b',
+    'v2.11.0': 'c289301158ffb6f6ad002d14af637f61bbec1997ed7eef0668d3649fdf3da58f',
+    'v2.11.1': '4e7b502baabd3b717e98b8c0b6f7ecd559ebde1394156c8daf5dcda1d8346104',
+    'v2.11.3': '811faa9795d2b2cd760380bb1d51f0cad7cfcf39a72951922ad1cdb24bb1e5fb',
+    'v2.11.4': '5e7f13060ccaedb2c20ca7a204f0191abfed174bdf0f2b3db2e793e9ab040085',
+    'v2.11.5': '3d9cf9391cdd429bdbe8659b88cbc3854bc7234a98d03b7eb44fa477378dc297',
+  }),
+  // Revision 6 adds the platform default stage responsibilities. Every digest
+  // changes; with the responsibilities removed, each catalog is still exactly
+  // its revision 5 catalog (asserted below).
+  6: Object.freeze({
+    'current-stable': '4a2ea2adce2dd16865c45c9e7cf8f13281914fd15411aae42e9f291ca34a4603',
+    'v2.6.18': '3af38b3baa77ab7c28a0e1b95df470f1b007943ca68158a2edb00796dcebac0d',
+    'v2.7.0': '44d63015a237381d9044dc8219231a6e76614d6c92404683792fd1198ff5a71d',
+    'v2.8.2': '2a191ae3f53684de66cdbe7e9e062cf8e4d28027fd5d212d5775c7357142713b',
+    'v2.9.0': '4666ba6747cc621e68ea897d9a0749269f6e06ecb84ca2cc2489052cd9af0a43',
+    'v2.11.0': '0ca8d3c0391bc05cb0b090de5d2c1e5a386e5165a25a4aff87460229e1d19b03',
+    'v2.11.1': 'a151a4bfa8a28d79ce8a27aa92ff8a19ef2241d35a6c3ef519874e37b222cd06',
+    'v2.11.3': '4e17edcc24c2f0f85e704126925bd479bcf1e97f9f730c128e8b3b1e00262787',
+    'v2.11.4': 'fa62937807897349f8837573391ddeb54bdb7b237c58daed3505163ffdf0b9f6',
+    'v2.11.5': '50dbd353aa4b9e74f6c166919eb2ba97b186d0fc823f942875f793849bc44884',
   }),
 });
+
+// The first revision whose catalogs carry stage responsibilities.
+const FIRST_RESPONSIBILITIES_REVISION = 6;
+const catalogDigestFor = (revision, catalog) =>
+  sha256(
+    canonicalJson(
+      revision < FIRST_RESPONSIBILITIES_REVISION ? withoutStageResponsibilities(catalog) : catalog,
+    ),
+  );
 
 const filesFor = (profileId) =>
   filesFromCompatibilityFixture({
@@ -75,9 +146,13 @@ const rebuilt = (manifest, patch) => {
 };
 
 describe('importer revision and mapper fingerprint', () => {
-  it('is on importer revision 3', () => {
-    expect(AIDLC_RELEASE_IMPORTER_REVISION).toBe(3);
+  it('is on importer revision 6', () => {
+    expect(AIDLC_RELEASE_IMPORTER_REVISION).toBe(6);
     expect(FIRST_FINGERPRINTED_IMPORTER_REVISION).toBe(2);
+  });
+
+  it('records the 2.11.3 sensor closure as complete, through its .js imports', () => {
+    expect(bundles['v2.11.3'].manifest.compatibility.dependencyClosureComplete).toBe(true);
   });
 
   it('reproduces the fingerprint pinned for the current revision', () => {
@@ -114,16 +189,17 @@ describe('importer revision and mapper fingerprint', () => {
   it('pins every vendored fixture catalog for the current revision', () => {
     const goldens = CATALOG_GOLDENS[AIDLC_RELEASE_IMPORTER_REVISION];
     expect(Object.keys(goldens).toSorted()).toEqual([...PROFILES].toSorted());
-    for (const profileId of PROFILES) {
+    for (const [profileId, digest] of Object.entries(goldens)) {
       expect({ profileId, sha256: bundles[profileId].manifest.catalog.sha256 }).toEqual({
         profileId,
-        sha256: goldens[profileId],
+        sha256: digest,
       });
     }
   });
 
   // A mapper that learned the 2.11 scope settings must not reinterpret a
-  // closure that authors none of them. Mapping happens at import
+  // closure that authors none of them. Revision 5 only adds responsibilities,
+  // so earlier revisions compare against the catalog without them. Mapping happens at import
   // and an existing pin keeps its own revision's bytes — but if the new mappers
   // produced a DIFFERENT catalog for the same source, a re-import under the new
   // revision would hand an unchanged release different semantics.
@@ -131,11 +207,35 @@ describe('importer revision and mapper fingerprint', () => {
     const revisions = Object.keys(CATALOG_GOLDENS).map(Number).toSorted();
     expect(revisions.at(-1)).toBe(AIDLC_RELEASE_IMPORTER_REVISION);
     for (const revision of revisions) {
-      for (const profileId of PROFILES) {
-        expect({ revision, profileId, sha256: bundles[profileId].manifest.catalog.sha256 }).toEqual(
-          { revision, profileId, sha256: CATALOG_GOLDENS[revision][profileId] },
-        );
+      for (const [profileId, digest] of Object.entries(CATALOG_GOLDENS[revision])) {
+        expect({
+          revision,
+          profileId,
+          sha256: catalogDigestFor(revision, bundles[profileId].catalog),
+        }).toEqual({ revision, profileId, sha256: digest });
       }
+    }
+  });
+
+  it('carries the default stage responsibilities and valid policies into every catalog', () => {
+    for (const profileId of PROFILES) {
+      const { workflow, blocks } = bundles[profileId].catalog;
+      for (const placement of workflow.placements) {
+        expect({
+          profileId,
+          stageId: placement.stageId,
+          permissions: placement.permissions,
+        }).toEqual({
+          profileId,
+          stageId: placement.stageId,
+          permissions: DEFAULT_STAGE_PERMISSIONS[placement.stageId] ?? null,
+        });
+      }
+      for (const stage of blocks.STAGE) {
+        expect(stage.permissions).toEqual(DEFAULT_STAGE_PERMISSIONS[stage.blockId] ?? null);
+      }
+      expect(() => validateStagePolicies(workflow.cedarPolicies)).not.toThrow();
+      expect(workflow.cedarPolicies).toContain('resource == Stage::"requirements-analysis"');
     }
   });
 
@@ -163,7 +263,7 @@ describe('importer revision and mapper fingerprint', () => {
   });
 
   it('refuses to build any revision other than its own', () => {
-    for (const importerRevision of [1, 2, 4]) {
+    for (const importerRevision of [1, 2, 3, 4, 5]) {
       expect(() =>
         buildReleaseBundle({
           profileId: 'v2.9.0',
@@ -179,9 +279,10 @@ describe('2.3.3 stays byte-identical across the importer bump', () => {
   it('maps the platform baseline to the exact catalog revision 1 produced', () => {
     const { catalog } = bundles['current-stable'];
     // Stripping every field a later mapper added is a no-op for 2.3.3: it
-    // authors none of them, so its i2 catalog is its i1 catalog, byte for byte.
+    // authors none of them, so apart from the revision 6 responsibilities its
+    // current catalog is its i1 catalog, byte for byte.
     expect(canonicalJson(legacyReleaseBundle(bundles['current-stable']).catalog)).toBe(
-      canonicalJson(catalog),
+      canonicalJson(withoutStageResponsibilities(catalog)),
     );
   });
 });
@@ -217,7 +318,7 @@ describe('manifest fingerprint validation', () => {
 
   it('accepts a revision newer than this code on shape alone, so a rollback cannot strand it', () => {
     const { manifest } = bundles['v2.9.0'];
-    const future = rebuilt(manifest, { importerRevision: 4, mapperFingerprint: 'e'.repeat(64) });
+    const future = rebuilt(manifest, { importerRevision: 7, mapperFingerprint: 'e'.repeat(64) });
     expect(validateReleaseManifest(future)).toBe(future);
   });
 });

@@ -89,6 +89,7 @@ describe('dispatchPersona — role: reviewer', () => {
         sectionIndex: null,
         resolvedModel: 'us.anthropic.claude-haiku-4-5',
         metrics: { tokensInput: 10, tokensOutput: 2 },
+        measured: true,
       });
       expect(publish).toHaveBeenCalledOnce();
     },
@@ -339,6 +340,42 @@ describe('dispatchPersona — process groups', () => {
   });
 });
 
+// A persona session installs into the same workspace as the lead, so it carries
+// the same pnpm store locations (workspace.js redirectHeavyDirs).
+describe('dispatchPersona — redirect environment', () => {
+  const envOf = async (overrides) => {
+    const seen = [];
+    await dispatchPersona({
+      ...baseDeps({
+        spawnFn: (_command, _args, options) => {
+          seen.push(options.env);
+          return okSpawn();
+        },
+      }),
+      role: 'support',
+      personaScope: { agentRef: 'aidlc-support-agent' },
+      brief: 'brief',
+      ...overrides,
+    });
+    return seen[0];
+  };
+
+  it('adds the pnpm store location to the off-mount cache environment', async () => {
+    const redirectEnv = { npm_config_store_dir: '/tmp/aidlc-cache/pnpm-store' };
+    expect(await envOf({ redirectEnv })).toMatchObject({
+      npm_config_cache: '/tmp/aidlc-cache/npm',
+      ...redirectEnv,
+    });
+  });
+
+  it('sets no pnpm variable when the caller passes none', async () => {
+    const env = await envOf({});
+    expect(env.npm_config_cache).toBe('/tmp/aidlc-cache/npm');
+    expect(env).not.toHaveProperty('npm_config_store_dir');
+    expect(env).not.toHaveProperty('npm_config_virtual_store_dir');
+  });
+});
+
 describe('dispatchPersona — the trusted scope of a dispatched persona', () => {
   const POLICY = { summaryConfirmation: 'required', learnings: 'off' };
 
@@ -425,6 +462,48 @@ describe('dispatchPersona — the trusted scope of a dispatched persona', () => 
 // loadMethodologyKnowledge). The promotion guard may only call an engine command
 // answered if EVERY prompt rendering that body carries the answer, so this tail
 // is the secondary-session half of that claim.
+describe('composePersonaPrompt — conversation language (#784)', () => {
+  it('states the language between the brief and the role section when set', () => {
+    const prompt = composePersonaPrompt({
+      brief: 'the brief',
+      persona: 'p',
+      knowledge: 'k',
+      role: 'reviewer',
+      conversationLanguage: { tag: 'ko', englishName: 'Korean', nativeName: '한국어' },
+    });
+    expect(prompt).toContain('Conversation language: Korean (한국어)');
+    expect(prompt.indexOf('## Conversation language')).toBeGreaterThan(prompt.indexOf('the brief'));
+    expect(prompt.indexOf('## Conversation language')).toBeLessThan(
+      prompt.indexOf('## Reviewer role'),
+    );
+  });
+
+  it('keeps the prompt byte-identical when unset', () => {
+    const shared = { brief: 'b', persona: 'p', knowledge: 'k', role: 'support' };
+    expect(composePersonaPrompt({ ...shared, conversationLanguage: null })).toBe(
+      composePersonaPrompt(shared),
+    );
+    expect(composePersonaPrompt(shared)).not.toContain('Conversation language');
+  });
+
+  it("renders the reviewer's real prompt with the language, as runReviewer dispatches it", () => {
+    const korean = { tag: 'ko', englishName: 'Korean', nativeName: '한국어' };
+    const args = {
+      stage: { stageId: 'functional-design', phase: 'inception', outputArtifacts: [] },
+      reviewerAgent: 'aidlc-architecture-reviewer-agent',
+      reviewerPersona: 'p',
+      knowledge: 'k',
+      round: 1,
+    };
+    const prompt = runStageInternals.buildReviewerPrompt({ ...args, conversationLanguage: korean });
+    expect(prompt).toContain('Conversation language: Korean (한국어)');
+    expect(prompt.indexOf('## Conversation language')).toBeLessThan(
+      prompt.indexOf('## Reviewer role'),
+    );
+    expect(runStageInternals.buildReviewerPrompt(args)).not.toContain('Conversation language');
+  });
+});
+
 describe('composePersonaPrompt — the dialect annex in a secondary session', () => {
   const INSTRUCTING = 'Obtain the branch with `{{INVOKE}} engine worktree info --slug current`.';
 

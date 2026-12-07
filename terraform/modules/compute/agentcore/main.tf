@@ -23,7 +23,7 @@ terraform {
     }
     awscc = {
       source  = "hashicorp/awscc"
-      version = "~> 1.0"
+      version = "~> 1.0, >= 1.103.0"
     }
   }
 }
@@ -68,9 +68,14 @@ locals {
   agentcore_files_exclude = setunion([for f in local.path_exclude : fileset(local.agentcore_source_path, f)]...)
   agentcore_files         = sort(setsubtract(local.agentcore_files_include, local.agentcore_files_exclude))
   agentcore_files_sha     = sha1(join("", [for f in local.agentcore_files : filesha1("${local.agentcore_source_path}/${f}")]))
+  # The OS package epoch is part of the image identity: a new epoch gives the
+  # image a new tag and rebuilds it, and the Dockerfile ARG makes the build
+  # skip the cached OS package layer. An empty epoch keeps the source hash.
+  agentcore_build_sha  = var.os_packages_epoch == "" ? local.agentcore_files_sha : sha1("${local.agentcore_files_sha}:${var.os_packages_epoch}")
+  agentcore_build_args = var.os_packages_epoch == "" ? var.docker_build_args : merge(var.docker_build_args, { OS_PACKAGES_EPOCH = var.os_packages_epoch })
   # A pre-built image (var.image_tag) replaces the build below.
   build_image         = var.image_tag == null
-  agentcore_image_tag = local.build_image ? substr(local.agentcore_files_sha, 0, 16) : var.image_tag
+  agentcore_image_tag = local.build_image ? substr(local.agentcore_build_sha, 0, 16) : var.image_tag
 
   credential_broker_function_arn = "arn:${local.partition}:lambda:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:function:${var.project_name}-credential-broker-${var.environment}"
   source_control_function_arn    = "arn:${local.partition}:lambda:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:function:${var.project_name}-source-control-${var.environment}"
@@ -131,6 +136,23 @@ locals {
   # range (offset 200) so they never collide with networking's public (0..) or
   # private (10..) subnets.
   agentcore_subnet_azs = slice(local.agentcore_az_names, 0, min(2, length(local.agentcore_az_names)))
+
+  # With subnet_ids set, use up to 2 of those in supported AZs instead of
+  # carving dedicated subnets (for VPCs whose address space is managed elsewhere).
+  use_provided_subnets = local.vpc_enabled && length(var.subnet_ids) > 0
+  provided_supported_subnet_ids = [
+    for id in(local.use_provided_subnets ? var.subnet_ids : []) : id
+    if contains(local.agentcore_az_ids, data.aws_subnet.provided[id].availability_zone_id)
+  ]
+  runtime_subnet_ids = local.use_provided_subnets ? slice(
+    local.provided_supported_subnet_ids, 0, min(2, length(local.provided_supported_subnet_ids))
+  ) : aws_subnet.agentcore[*].id
+}
+
+data "aws_subnet" "provided" {
+  for_each = local.use_provided_subnets ? toset(var.subnet_ids) : toset([])
+
+  id = each.value
 }
 
 module "dynamodb_kms_runtime_access" {
@@ -138,11 +160,13 @@ module "dynamodb_kms_runtime_access" {
 
   kms_key_arn = var.kms_key_arn
   dns_suffix  = local.dns_suffix
-  role_names = merge({
+  role_names = merge(local.runtime_direct_data_access ? {
     agentcore = aws_iam_role.agentcore.name
-    }, local.mcp_gateway_enabled ? {
+    } : {}, local.mcp_gateway_enabled ? {
     mcp_tools       = aws_iam_role.mcp_tools[0].name
     mcp_interceptor = aws_iam_role.mcp_interceptor[0].name
+    } : {}, local.engine_data_enabled ? {
+    engine_data = aws_iam_role.engine_data[0].name
   } : {})
 }
 
@@ -153,7 +177,7 @@ module "dynamodb_kms_runtime_access" {
 resource "aws_ecr_repository" "agentcore" {
   name                 = "${var.project_name}-agentcore-${var.environment}"
   image_tag_mutability = "MUTABLE"
-  force_delete         = var.environment == "dev"
+  force_delete         = var.environment != "prod"
 
   image_scanning_configuration {
     scan_on_push = true
@@ -232,10 +256,10 @@ module "agentcore_docker_build" {
   # AgentCore Runtime runs arm64 only.
   platform   = "linux/arm64"
   builder    = "default"
-  build_args = var.docker_build_args
+  build_args = local.agentcore_build_args
 
   triggers = {
-    dir_sha = local.agentcore_files_sha
+    dir_sha = local.agentcore_build_sha
   }
 }
 
@@ -270,10 +294,10 @@ module "agentcore_docker_build_amd64" {
   docker_file_path = "${local.agentcore_source_path}/agentcore/Dockerfile"
   platform         = "linux/amd64"
   builder          = "default"
-  build_args       = var.docker_build_args
+  build_args       = local.agentcore_build_args
 
   triggers = {
-    dir_sha = local.agentcore_files_sha
+    dir_sha = local.agentcore_build_sha
   }
 }
 
@@ -301,7 +325,7 @@ resource "aws_dynamodb_table" "v2_executions" {
   write_capacity              = local.write_capacity
   deletion_protection_enabled = var.deletion_protection
 
-  # Only ephemeral authentication selection/invocation records set this field.
+  # Ephemeral authentication records and empty discussion drafts set this field.
   # Historical execution records are retained unchanged.
   ttl {
     attribute_name = "agentAuthTtl"
@@ -446,13 +470,14 @@ resource "aws_iam_role_policy" "agentcore" {
         },
         {
           # Git and agent credentials are fetched just-in-time from the broker.
-          # Provider review operations use the token-owning source-control service.
+          # Provider review operations use the token-owning source-control service
+          # (only its `runtime` alias once runtime grants are enforced).
           Effect = "Allow"
           Action = ["lambda:InvokeFunction"]
-          Resource = [
-            local.credential_broker_function_arn,
-            local.source_control_function_arn,
-          ]
+          Resource = concat(
+            [local.credential_broker_function_arn],
+            local.runtime_direct_data_access ? [local.source_control_function_arn] : [],
+          )
         },
         {
           # General runtime hardening: application credentials cannot assume another role.
@@ -466,6 +491,12 @@ resource "aws_iam_role_policy" "agentcore" {
           Action   = ["logs:CreateLogStream", "logs:PutLogEvents", "logs:CreateLogGroup"]
           Resource = "arn:${local.partition}:logs:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/bedrock-agentcore/*"
         },
+      ],
+      # Direct data access for runtimes on the pre-engine-data path. Removed
+      # once runtime grants are enforced: engine-data and the credential broker
+      # then serve every one of these reads and writes under a grant. (A filter,
+      # not a conditional: the statement shapes differ and would not unify.)
+      [for statement in [
         {
           # Business graph (Neptune) read + write.
           Effect   = "Allow"
@@ -491,8 +522,8 @@ resource "aws_iam_role_policy" "agentcore" {
           Action   = ["s3:GetObject", "s3:GetObjectVersion", "s3:ListBucket"]
           Resource = [var.artifacts_bucket_arn, "${var.artifacts_bucket_arn}/*"]
         },
-      ],
-      var.websocket_execution_arn != "" ? [
+      ] : statement if local.runtime_direct_data_access],
+      local.runtime_direct_data_access && var.websocket_execution_arn != "" ? [
         {
           # Push live output/questions to the realtime websocket.
           Effect   = "Allow"
@@ -500,7 +531,7 @@ resource "aws_iam_role_policy" "agentcore" {
           Resource = "${var.websocket_execution_arn}/*"
         },
       ] : [],
-      [
+      local.runtime_direct_data_access ? [
         {
           # Read non-secret agent model settings. Agent credentials are resolved
           # only through the credential broker using a signed invocation grant.
@@ -511,6 +542,9 @@ resource "aws_iam_role_policy" "agentcore" {
             aws_ssm_parameter.tier_models.arn,
           ]
         },
+      ] : [],
+      # Not in the gateway_only profile (mcp-gateway-targets.tf denies it).
+      local.runtime_direct_data_access && var.runtime_mcp_credentials != "gateway_only" ? [
         {
           # MCP secrets: at stage start (and verify) the runtime resolves the
           # `${VAR}` refs in a config from SSM SecureString, tier-scoped — global at
@@ -524,6 +558,8 @@ resource "aws_iam_role_policy" "agentcore" {
             "arn:${local.partition}:ssm:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/${var.environment}/projects/*/mcp-secrets/*",
           ]
         },
+      ] : [],
+      [
         {
           # Async stage invocation (docs/v2-parallel.md WP1): the run-stage-start
           # background job completes/heartbeats the durable callback the
@@ -670,6 +706,23 @@ resource "aws_ssm_parameter" "pr_strategy" {
   tags = var.tags
 }
 
+# Platform-wide lane sync policy (none | before-stage). Projects store either
+# an explicit override or `default`; the effective value is snapshotted onto
+# each new intent. var.lane_sync_policy seeds the value when the parameter is
+# created; the Admin UI manages it afterwards.
+resource "aws_ssm_parameter" "lane_sync_policy" {
+  name        = "/${var.project_name}/${var.environment}/lane-sync-policy"
+  description = "Unit lane sync with the intent branch: none | before-stage (Admin UI managed)"
+  type        = "String"
+  value       = var.lane_sync_policy
+
+  lifecycle {
+    ignore_changes = [value]
+  }
+
+  tags = var.tags
+}
+
 # Composer LLM bypass — when enabled (the default) a clean deterministic
 # keyword match answers a front compose without any LLM call; disabling it
 # forces every compose through the composer agent. Managed by the Admin UI.
@@ -726,7 +779,7 @@ resource "aws_ssm_parameter" "kiro_api_key" {
 # ---------------------------------------------------------------------------
 
 resource "aws_subnet" "agentcore" {
-  count = local.vpc_enabled ? length(local.agentcore_subnet_azs) : 0
+  count = local.vpc_enabled && !local.use_provided_subnets ? length(local.agentcore_subnet_azs) : 0
 
   vpc_id            = var.vpc_id
   availability_zone = local.agentcore_subnet_azs[count.index]
@@ -762,6 +815,13 @@ resource "aws_security_group" "agentcore" {
   }
 
   tags = var.tags
+
+  lifecycle {
+    precondition {
+      condition     = !local.use_provided_subnets || length(local.provided_supported_subnet_ids) > 0
+      error_message = "None of subnet_ids is in an AgentCore-supported Availability Zone (see agentcore_supported_az_ids)."
+    }
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -770,37 +830,75 @@ resource "aws_security_group" "agentcore" {
 
 locals {
   runtime_environment_variables = merge({
+    POWERTOOLS_SDK_UA_APP_ID_DISABLED = "true"
+
     AWS_SDK_UA_APP_ID             = var.aws_sdk_ua_app_id
     V2_WORKSPACE_DIR              = "/mnt/workspace"
     V2_PROCESS_TABLE              = aws_dynamodb_table.v2_executions.name
-    BLOCKS_TABLE                  = var.blocks_table_name
-    ARTIFACTS_BUCKET              = var.artifacts_bucket_name
-    NEPTUNE_ENDPOINT              = var.neptune_endpoint
-    CONNECTIONS_TABLE             = var.connections_table_name
-    WEBSOCKET_ENDPOINT            = var.websocket_endpoint
     AIDLC_REPO_REF                = var.aidlc_repo_ref
     BEDROCK_MODEL                 = var.bedrock_model
     BEDROCK_REGION                = var.bedrock_region
     AWS_REGION                    = var.aws_region
     CREDENTIAL_BROKER_FUNCTION    = "${var.project_name}-credential-broker-${var.environment}"
     SOURCE_CONTROL_FUNCTION       = "${var.project_name}-source-control-${var.environment}"
-    MCP_SECRETS_SSM_PREFIX        = "/${var.project_name}/${var.environment}"
     RUNTIME_COMPATIBILITY_VERSION = "1"
     POWERTOOLS_SERVICE_NAME       = var.powertools_service_name
     POWERTOOLS_LOG_LEVEL          = var.powertools_log_level
+    }, local.runtime_direct_data_access ? {
+    # Only the direct clients read these; engine-data and the broker own them
+    # once runtime grants are enforced.
+    BLOCKS_TABLE           = var.blocks_table_name
+    ARTIFACTS_BUCKET       = var.artifacts_bucket_name
+    NEPTUNE_ENDPOINT       = var.neptune_endpoint
+    CONNECTIONS_TABLE      = var.connections_table_name
+    WEBSOCKET_ENDPOINT     = var.websocket_endpoint
+    MCP_SECRETS_SSM_PREFIX = "/${var.project_name}/${var.environment}"
+    } : {
+    # The role holds no process-table access: invocations needing a sandbox
+    # policy must carry one instead of the runtime reading the settings.
+    RUNTIME_DATA_ACCESS = "engine_data_only"
     }, local.mcp_gateway_enabled ? {
     AIDLC_MCP_GATEWAY_URL    = aws_bedrockagentcore_gateway.mcp[0].gateway_url
     AIDLC_MCP_GATEWAY_TARGET = aws_bedrockagentcore_gateway_target.aidlc[0].name
+    } : {}, var.runtime_mcp_credentials == "gateway_only" ? {
+    RUNTIME_MCP_CREDENTIALS = "gateway_only"
+    } : {}, length(local.mcp_gateway_custom_targets) > 0 ? {
+    # Tells the runtime to materialize the customer-tool proxy; it carries no
+    # target, endpoint or credential.
+    AIDLC_MCP_GATEWAY_CUSTOM_TARGETS = "true"
+    } : {}, local.engine_data_enabled ? {
+    ENGINE_DATA_FUNCTION    = module.engine_data_lambda[0].lambda_function_name
+    SOURCE_CONTROL_FUNCTION = local.source_control_runtime_alias_arn
+    # Inference routing a deployment opts into. Absent keys keep the runtime's
+    # environment, and with it every published environment's, as it was.
+    } : {}, var.bedrock_gateway_url != "" ? {
+    BEDROCK_GATEWAY_URL = var.bedrock_gateway_url
+    } : {}, var.bedrock_gateway_url != "" && var.bedrock_gateway_disable_content_type_guard ? {
+    BEDROCK_GATEWAY_DISABLE_CONTENT_TYPE_GUARD = "true"
+    } : {}, length(var.bedrock_model_aliases) > 0 ? {
+    AIDLC_MODEL_ALIASES = jsonencode(var.bedrock_model_aliases)
   } : {})
 }
 
 resource "awscc_bedrockagentcore_runtime" "stage_executor" {
-  depends_on = [aws_iam_role_policy.agentcore, aws_iam_role_policy.agentcore_invoke_mcp_gateway]
+  depends_on = [
+    aws_iam_role_policy.agentcore,
+    aws_iam_role_policy.agentcore_invoke_mcp_gateway,
+    aws_iam_role_policy.agentcore_invoke_engine_data,
+    # The native workspace storage has to be mountable before the runtime
+    # carries its entry: a mount that fails makes every invocation fail.
+    aws_iam_role_policy.agentcore_native_workspace,
+    aws_efs_file_system_policy.native_workspace,
+    aws_efs_mount_target.native_workspace,
+  ]
 
   agent_runtime_name = replace("${var.project_name}_agentcore_${var.environment}", "-", "_")
   role_arn           = aws_iam_role.agentcore.arn
   # The container speaks the HTTP contract (POST /invocations + GET /ping on 8080).
   protocol_configuration = "HTTP"
+
+  # Keep microVMs on V1 until the snapshot restore qualification in #719 passes.
+  platform_version = "V1"
 
   agent_runtime_artifact = {
     container_configuration = {
@@ -813,7 +911,7 @@ resource "awscc_bedrockagentcore_runtime" "stage_executor" {
   network_configuration = {
     network_mode = var.network_mode
     network_mode_config = local.vpc_enabled ? {
-      subnets         = aws_subnet.agentcore[*].id
+      subnets         = local.runtime_subnet_ids
       security_groups = aws_security_group.agentcore[*].id
     } : null
   }
@@ -831,7 +929,19 @@ resource "awscc_bedrockagentcore_runtime" "stage_executor" {
   # image + mount) until stopped/idle-reaped, and the mount is re-attached by
   # session id afterwards. Rewind/cancel therefore stop the session explicitly
   # (lambda/intents) so relaunches pick up the current image.
-  filesystem_configurations = [{ session_storage = { mount_path = "/mnt/workspace" } }]
+  #
+  # With enable_native_workspace_storage, the runtime also mounts the native
+  # workspace file system (native-workspace-storage.tf). Unlike the session
+  # storage, that mount is the same for every session of the runtime.
+  filesystem_configurations = concat(
+    [{ session_storage = { mount_path = "/mnt/workspace" } }],
+    local.native_workspace_storage_enabled ? [{
+      efs_access_point = {
+        access_point_arn = aws_efs_access_point.native_workspace[0].arn
+        mount_path       = local.native_workspace_mount_path
+      }
+    }] : [],
+  )
 
   # idle 900s: with park/resume a parked question lets the session idle and free
   # compute after 15 min (the resume lambda may also StopRuntimeSession sooner).

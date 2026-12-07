@@ -54,10 +54,18 @@ locals {
   yjs_files_include = setunion([for f in local.path_include : fileset(local.yjs_source_path, f)]...)
   yjs_files_exclude = setunion([for f in local.path_exclude : fileset(local.yjs_source_path, f)]...)
   yjs_files         = sort(setsubtract(local.yjs_files_include, local.yjs_files_exclude))
-  yjs_files_sha     = sha1(join("", [for f in local.yjs_files : filesha1("${local.yjs_source_path}/${f}")]))
+  yjs_shared_files  = ["space-permissions.js", "space-membership.js", "business-roles.js", "business-role-catalog.json", "policies/space.cedar", "realtime-token.js"]
+  yjs_files_sha = sha1(join("", concat(
+    [for f in local.yjs_files : filesha1("${local.yjs_source_path}/${f}")],
+    [for f in local.yjs_shared_files : filesha1("${local.yjs_source_path}/../shared/${f}")]
+  )))
+  # The OS package epoch is part of the image identity, as in the AgentCore
+  # module. The tag must change too: the task definition runs the image by tag.
+  yjs_build_sha  = var.os_packages_epoch == "" ? local.yjs_files_sha : sha1("${local.yjs_files_sha}:${var.os_packages_epoch}")
+  yjs_build_args = var.os_packages_epoch == "" ? var.docker_build_args : merge(var.docker_build_args, { OS_PACKAGES_EPOCH = var.os_packages_epoch })
   # A pre-built image (var.image_tag) replaces the build below.
   build_image   = var.image_tag == null
-  yjs_image_tag = local.build_image ? substr(local.yjs_files_sha, 0, 16) : var.image_tag
+  yjs_image_tag = local.build_image ? substr(local.yjs_build_sha, 0, 16) : var.image_tag
   # Pre-built images deploy by digest, so a moved tag can't change a revision.
   yjs_image_uri = local.build_image ? module.yjs_docker_build[0].image_uri : "${aws_ecr_repository.yjs_server.repository_url}@${data.aws_ecr_image.yjs_server[0].image_digest}"
 }
@@ -73,7 +81,7 @@ data "aws_ecr_image" "yjs_server" {
 resource "aws_ecr_repository" "yjs_server" {
   name                 = "${var.project_name}-yjs-server-${var.environment}"
   image_tag_mutability = "MUTABLE"
-  force_delete         = var.environment == "dev"
+  force_delete         = var.environment != "prod"
 
   image_scanning_configuration {
     scan_on_push = true
@@ -123,16 +131,16 @@ module "yjs_docker_build" {
   # never run concurrently (parallel kreuzwerker provider builds deadlock).
   # It can never change the tag or trigger a rebuild.
   image_tag        = "${local.yjs_image_tag}${substr(var.build_after, 0, 0)}"
-  source_path      = local.yjs_source_path
+  source_path      = abspath("${local.yjs_source_path}/..")
   docker_file_path = "${local.yjs_source_path}/Dockerfile"
   platform         = "linux/amd64"
   # BuildKit session path instead of the provider's legacy tar.gz streaming —
   # see the agents module for rationale.
   builder    = "default"
-  build_args = var.docker_build_args
+  build_args = local.yjs_build_args
 
   triggers = {
-    dir_sha = local.yjs_files_sha
+    dir_sha = local.yjs_build_sha
   }
 }
 
@@ -210,6 +218,21 @@ resource "aws_iam_role_policy" "ecs_task" {
     Statement = [
       {
         Effect   = "Allow"
+        Action   = ["lambda:InvokeFunction"]
+        Resource = var.space_permissions_function_arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["lambda:InvokeFunction"]
+        Resource = var.stage_permissions_function_arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem"]
+        Resource = var.access_table_arn
+      },
+      {
+        Effect   = "Allow"
         Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
         Resource = "${aws_cloudwatch_log_group.yjs_server.arn}:*"
       }
@@ -247,9 +270,16 @@ resource "aws_ecs_task_definition" "yjs_server" {
       protocol      = "tcp"
     }]
     environment = concat([
+      { name = "STAGE_PERMISSIONS_FUNCTION", value = var.stage_permissions_function_arn },
+      { name = "SPACE_PERMISSIONS_FUNCTION", value = var.space_permissions_function_arn },
+      { name = "ACCESS_TABLE", value = var.access_table_name },
       {
         name  = "AWS_SDK_UA_APP_ID"
         value = var.aws_sdk_ua_app_id
+      },
+      {
+        name  = "POWERTOOLS_SDK_UA_APP_ID_DISABLED"
+        value = "true"
       },
       {
         name  = "COGNITO_USER_POOL_ID"

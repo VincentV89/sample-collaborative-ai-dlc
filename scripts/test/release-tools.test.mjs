@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
+  appendFileSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -17,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import yaml from 'js-yaml';
 import { stubPublicEcr } from './helpers/public-ecr.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -27,6 +29,7 @@ const deployTerraform = join(root, 'scripts/deploy-terraform.sh');
 const destroyTerraform = join(root, 'scripts/destroy.sh');
 const generateEnv = join(root, 'scripts/generate-env.sh');
 const releaseWorkflow = join(root, '.github/workflows/release.yml');
+const prepareWorkflow = join(root, '.github/workflows/prepare-release.yml');
 const demoWorkflow = join(root, '.github/workflows/deploy-demo.yml');
 const mainDemoWorkflow = join(root, '.github/workflows/deploy-main.yml');
 const yjsDockerfile = join(root, 'lambda/yjs-server/Dockerfile');
@@ -37,6 +40,7 @@ const run = (file, args, options = {}) =>
     encoding: 'utf8',
     env: { ...process.env, ...options.env },
     shell: false,
+    input: options.input,
   });
 
 const writeJson = (path, value) => writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
@@ -94,6 +98,119 @@ test('current release metadata is internally consistent', () => {
   const version = JSON.parse(readFileSync(join(root, 'package.json'))).version;
   const checked = run('node', ['scripts/release.mjs', 'check', version]);
   assert.equal(checked.status, 0, checked.stderr);
+});
+
+test('release forwards every deployment configuration secret through the reusable workflow contract', () => {
+  const release = yaml.load(readFileSync(releaseWorkflow, 'utf8')).jobs['deploy-demo'];
+  const deployment = yaml.load(readFileSync(demoWorkflow, 'utf8'));
+  const configurationSecrets = Object.values(deployment.jobs.deploy.env)
+    .flatMap((value) =>
+      [...String(value).matchAll(/\bsecrets\.([A-Z_][A-Z0-9_]*)/g)].map((match) => match[1]),
+    )
+    .toSorted();
+
+  assert.ok(configurationSecrets.includes('APP_DOMAIN'));
+  assert.ok(configurationSecrets.includes('SSO_CONFIG'));
+  assert.equal(typeof release.secrets, 'object', 'release must use explicit secret mappings');
+  assert.deepEqual(
+    Object.keys(release.secrets ?? {}).toSorted(),
+    configurationSecrets,
+    'release must forward all deployment configuration secrets, without unrelated secrets',
+  );
+  for (const name of configurationSecrets) {
+    assert.equal(release.secrets[name], '${{ secrets.' + name + ' }}');
+    assert.ok(
+      Object.hasOwn(deployment.on.workflow_call.secrets, name),
+      `${name} must be declared by the reusable workflow`,
+    );
+  }
+});
+
+test('release secret forwarding does not activate optional main deployment secrets', () => {
+  const main = yaml.load(readFileSync(mainDemoWorkflow, 'utf8')).jobs['deploy-main'];
+  const deployment = yaml.load(readFileSync(demoWorkflow, 'utf8'));
+  assert.equal(main.secrets, undefined);
+  for (const [name, secret] of Object.entries(deployment.on.workflow_call.secrets)) {
+    assert.equal(secret.required, false, `${name} must remain optional for main deployments`);
+  }
+});
+
+test('release configuration rejects missing domain or SSO settings before AWS credentials', () => {
+  const deployment = yaml.load(readFileSync(demoWorkflow, 'utf8')).jobs.deploy;
+  const validationIndex = deployment.steps.findIndex(
+    (step) => step.name === 'Validate deployment configuration',
+  );
+  const credentialsIndex = deployment.steps.findIndex(
+    (step) => step.name === 'Configure AWS credentials',
+  );
+  assert.ok(validationIndex >= 0 && validationIndex < credentialsIndex);
+  const env = Object.fromEntries(Object.keys(deployment.env).map((name) => [name, '']));
+  Object.assign(env, {
+    AWS_ACCOUNT_ID: '123456789012',
+    AWS_REGION: 'us-east-1',
+    AWS_ROLE_ARN: 'arn:aws:iam::123456789012:role/deploy',
+    BEDROCK_MODEL: 'test-model',
+    TF_STATE_BUCKET: 'test-state',
+    TF_STATE_KEY: 'terraform.tfstate',
+    TF_STATE_REGION: 'us-east-1',
+    GITHUB_ENVIRONMENT: 'demo-release',
+    REQUIRE_CUSTOM_DOMAIN: 'true',
+    APP_DOMAIN: 'localhost',
+    APP_DOMAIN_ALIASES: '[]',
+    ACM_CERTIFICATE_ARN: 'arn:aws:acm:us-east-1:123456789012:certificate/test',
+    AUTH_MODE: 'hybrid',
+    SSO_CONFIG: '{}',
+  });
+  const validate = (overrides = {}) =>
+    run('bash', ['-e', '-c', deployment.steps[validationIndex].run], {
+      env: { ...env, ...overrides },
+    });
+  const valid = validate();
+  assert.equal(valid.status, 0, valid.stderr);
+
+  const missingDomain = validate({ APP_DOMAIN: '', ACM_CERTIFICATE_ARN: '' });
+  assert.notEqual(missingDomain.status, 0);
+  assert.match(missingDomain.stderr, /Custom-domain configuration is required/);
+
+  const missingSso = validate({ SSO_CONFIG: '' });
+  assert.notEqual(missingSso.status, 0);
+  assert.match(missingSso.stderr, /AUTH_MODE hybrid requires the SSO_CONFIG secret/);
+});
+
+test('release check ignores local tooling and worktrees but validates application manifests', () => {
+  const fixture = mkdtempSync(join(tmpdir(), 'aidlc-release-local-folders-'));
+  const version = '2.0.0';
+  try {
+    mkdirSync(join(fixture, 'scripts'));
+    cpSync(join(root, 'scripts/release.mjs'), join(fixture, 'scripts/release.mjs'));
+    writeJson(join(fixture, 'package.json'), { name: 'aidlc', version, private: true });
+    writeJson(join(fixture, 'package-lock.json'), {
+      version,
+      packages: { '': { version } },
+    });
+    writeFileSync(join(fixture, 'CHANGELOG.md'), `# Changelog\n\n## [${version}] - TBD\n`);
+    for (const directory of ['.opencode', '.playwright-mcp', '.worktrees/other-branch']) {
+      mkdirSync(join(fixture, directory), { recursive: true });
+      writeJson(join(fixture, directory, 'package.json'), {
+        name: 'local-tool',
+        version: '1.0.0',
+      });
+    }
+    mkdirSync(join(fixture, 'frontend'));
+    writeJson(join(fixture, 'frontend/package.json'), { name: 'frontend', private: true });
+
+    const checked = run('node', ['scripts/release.mjs', 'check', version], { cwd: fixture });
+    assert.equal(checked.status, 0, checked.stderr);
+
+    writeJson(join(fixture, 'frontend/package.json'), { name: 'frontend', version: '1.0.0' });
+    const invalid = run('node', ['scripts/release.mjs', 'check', version], { cwd: fixture });
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, /frontend\/package\.json must not define a version/);
+    assert.match(invalid.stderr, /frontend\/package\.json must set private: true/);
+    assert.doesNotMatch(invalid.stderr, /\.opencode|\.playwright-mcp|\.worktrees/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
 });
 
 test('release and main deployments use isolated protected environments and GitHub OIDC', () => {
@@ -158,6 +275,137 @@ test('release and main deployments use isolated protected environments and GitHu
       deployment.indexOf('- name: Deploy frontend'),
     'frontend deployment must follow the infrastructure script',
   );
+});
+
+// How releasing and bug fixing works, in plain words:
+//
+// Every minor or major release lives on its own branch. Running the "Prepare Release
+// Branch" workflow from main creates release/X.Y.x (for example release/2.5.x) from the
+// current main. The changelog and version bump land on that branch through a normal PR,
+// and the "Publish Release" workflow is then run from the branch itself — it creates the
+// vX.Y.Z tag and deploys. main itself is never tagged or published directly.
+//
+// Bug fixes go to the release branch first: branch off release/X.Y.x, fix, PR back into
+// release/X.Y.x, and publish the patch (for example v2.5.1) from there. Afterwards the
+// release branch is merged back into main with a real merge commit (never squashed), so
+// main carries every fix that customers already have.
+//
+// The safety net: "Prepare Release Branch" refuses to start a new line while any
+// release/X.Y.x line branch still has commits that main lacks. A fix shipped in 2.5.1 can
+// therefore not quietly disappear again in 2.6.0 because someone forgot the back-merge.
+//
+// This test pins the workflow wiring that keeps all of the above true.
+test('releases publish only from line branches that the prepare workflow creates', () => {
+  const release = readFileSync(releaseWorkflow, 'utf8');
+  const prepareText = readFileSync(prepareWorkflow, 'utf8');
+  const prepare = yaml.load(prepareText);
+
+  // Publishing accepts no ref besides release/X.Y.x and pins the version to the branch line.
+  assert.match(release, /case "\$GITHUB_REF" in/);
+  assert.match(release, /refs\/heads\/release\/\*\.x\)/);
+  assert.doesNotMatch(release, /refs\/heads\/main/);
+  assert.match(release, /"\$VERSION" != "\$line"\.\*/);
+
+  // Line branches are created from main by the prepare workflow, with the publish permissions model.
+  assert.ok(
+    prepare.on.workflow_dispatch.inputs.line.required,
+    'the release line input is required',
+  );
+  assert.equal(prepare.permissions.contents, 'read');
+  assert.equal(prepare.jobs.prepare.permissions.contents, 'write');
+  assert.equal(prepare.concurrency.group, 'release', 'branch creation must not race a publish');
+  assert.match(prepareText, /"\$GITHUB_REF" != refs\/heads\/main/);
+  assert.match(prepareText, /\^\[0-9\]\+\\\.\[0-9\]\+\$/);
+  assert.match(prepareText, /git ls-remote --exit-code origin "refs\/heads\/release\/\$LINE\.x"/);
+  assert.match(prepareText, /git push origin "\$GITHUB_SHA:refs\/heads\/release\/\$LINE\.x"/);
+  assert.doesNotMatch(prepareText, /git tag -a|gh release create/);
+
+  // A new line must not start while a fix sits un-back-merged on any release branch.
+  assert.match(
+    prepareText,
+    /git merge-base --is-ancestor "refs\/remotes\/origin\/\$branch" "\$GITHUB_SHA"/,
+  );
+
+  // The demo guard trusts a release tag on its own protected line branch and
+  // keeps the main fallback only for releases that predate line branches.
+  const demo = readFileSync(demoWorkflow, 'utf8');
+  assert.match(demo, /line_ref="refs\/remotes\/origin\/release\/\$line\.x"/);
+  assert.match(demo, /git merge-base --is-ancestor "\$deploy_commit" "\$line_ref"/);
+  assert.match(demo, /git merge-base --is-ancestor "\$deploy_commit" "\$main_commit"/);
+});
+
+// Only X.Y.x line branches take part in back-merges. Other release/* names —
+// the frozen release/1.x maintenance line (v1 fixes never merge into v2 main)
+// and preparation branches from the previous naming, such as release/2.1.0 —
+// must not block new lines, or the first dispatch would fail forever.
+test('the new-line guard ignores release branches that are not X.Y.x lines', () => {
+  const prepare = yaml.load(readFileSync(prepareWorkflow, 'utf8'));
+  const validate = prepare.jobs.prepare.steps.find(
+    (step) => step.name === 'Validate the new release line',
+  ).run;
+
+  const fixture = mkdtempSync(join(tmpdir(), 'aidlc-prepare-guard-'));
+  const gitEnv = {
+    GIT_AUTHOR_NAME: 'release-tools-test',
+    GIT_AUTHOR_EMAIL: 'release-tools-test@example.com',
+    GIT_COMMITTER_NAME: 'release-tools-test',
+    GIT_COMMITTER_EMAIL: 'release-tools-test@example.com',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_SYSTEM: '/dev/null',
+  };
+  const git = (cwd, ...args) =>
+    execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...gitEnv } }).trim();
+
+  // The origin repository: main carries v2.4.0 and has moved on, release/2.4.x
+  // is fully back-merged, and release/2.1.0 (an old preparation branch) and the
+  // frozen release/1.x both hold commits that main lacks.
+  const origin = join(fixture, 'origin');
+  mkdirSync(origin);
+  git(origin, 'init', '-q', '-b', 'main');
+  git(origin, 'commit', '--allow-empty', '-q', '-m', 'base');
+  git(origin, 'branch', 'release/2.1.0');
+  git(origin, 'branch', 'release/1.x');
+  git(origin, 'commit', '--allow-empty', '-q', '-m', 'release 2.4.0');
+  git(origin, 'tag', 'v2.4.0');
+  git(origin, 'branch', 'release/2.4.x');
+  git(origin, 'commit', '--allow-empty', '-q', '-m', 'main moves on');
+  for (const branch of ['release/2.1.0', 'release/1.x']) {
+    git(origin, 'switch', '-q', branch);
+    git(origin, 'commit', '--allow-empty', '-q', '-m', `only on ${branch}`);
+  }
+  git(origin, 'switch', '-q', 'main');
+
+  const clone = join(fixture, 'clone');
+  git(fixture, 'clone', '-q', origin, clone);
+  const guardEnv = {
+    ...gitEnv,
+    GITHUB_REF: 'refs/heads/main',
+    GITHUB_SHA: git(clone, 'rev-parse', 'HEAD'),
+    LINE: '2.5',
+  };
+
+  // Neither the stale preparation branch nor frozen release/1.x block the line.
+  const accepted = run('bash', ['-e', '-o', 'pipefail', '-c', validate], {
+    cwd: clone,
+    env: guardEnv,
+  });
+  assert.equal(accepted.status, 0, accepted.stderr);
+
+  // A real line branch with a commit that main lacks still blocks, and the
+  // error names only that branch.
+  git(origin, 'switch', '-q', '-c', 'release/2.3.x', 'v2.4.0^');
+  git(origin, 'commit', '--allow-empty', '-q', '-m', 'fix only on release/2.3.x');
+  git(origin, 'switch', '-q', 'main');
+  git(clone, 'fetch', '-q', 'origin');
+  const blocked = run('bash', ['-e', '-o', 'pipefail', '-c', validate], {
+    cwd: clone,
+    env: guardEnv,
+  });
+  assert.notEqual(blocked.status, 0, 'an unmerged line branch must block a new line');
+  assert.match(blocked.stderr, /Back-merge these release branches into main .*release\/2\.3\.x/);
+  assert.doesNotMatch(blocked.stderr, /release\/2\.1\.0|release\/1\.x/);
+
+  rmSync(fixture, { recursive: true, force: true });
 });
 
 test('demo deployments use the resolved backend for both concurrency and Terraform', () => {
@@ -254,28 +502,39 @@ test('deployment scripts enforce locked dependencies without install hooks', () 
   assert.match(frontendDeployment, /npm ci --ignore-scripts/);
 });
 
-test('Yjs image pins readable ownership and modes for non-root runtime files', () => {
+test('Yjs image ships its shared authorization modules and Cedar policy for its non-root runtime', () => {
   const dockerfile = readFileSync(yjsDockerfile, 'utf8');
-
   assert.match(
     dockerfile,
-    /COPY --chown=node:node --chmod=0644 package\.json package-lock\.json \.\//,
+    /COPY --chown=node:node --chmod=0644 yjs-server\/package\.json yjs-server\/package-lock\.json \.\//,
   );
-  const runtimeCopy = dockerfile.match(
-    /^COPY --chown=node:node --chmod=0644 (server\.js .+) \.\/$/m,
+  assert.match(
+    dockerfile,
+    /COPY --chown=node:node --chmod=0644 yjs-server\/\*\.js \.\/yjs-server\//,
   );
-  assert.ok(runtimeCopy, 'runtime sources must be readable by the non-root user');
-  const runtimeFiles = new Set(runtimeCopy[1].split(/\s+/));
-  for (const file of runtimeFiles) {
-    const source = readFileSync(join(dirname(yjsDockerfile), file), 'utf8');
-    for (const [, dependency] of source.matchAll(/['"]\.\/([^'"]+\.js)['"]/g)) {
-      assert.ok(runtimeFiles.has(dependency), `${file} imports unpackaged ${dependency}`);
+  const shared = dockerfile.match(
+    /^COPY --chown=node:node --chmod=0644 (shared\/.+) \.\/shared\/$/m,
+  );
+  assert.ok(shared, 'canonical membership and policy sources must be in the image');
+  const files = new Set(shared[1].split(/\s+/));
+  for (const file of files) {
+    const source = readFileSync(join(dirname(yjsDockerfile), '..', file), 'utf8');
+    for (const [, dependency] of source.matchAll(/['"]\.\/([^'"]+\.(?:js|json))['"]/g)) {
+      assert.ok(files.has(`shared/${dependency}`), `${file} imports unpackaged ${dependency}`);
     }
   }
-  assert.ok(
-    dockerfile.indexOf('--chmod=0644 server.js') < dockerfile.indexOf('USER node'),
-    'runtime source permissions must be fixed before dropping privileges',
+  assert.match(
+    dockerfile,
+    /RUN chmod 0755 \/app\/shared \/app\/shared\/policies \/app\/yjs-server/,
   );
+  assert.match(
+    dockerfile,
+    /^COPY --chown=node:node --chmod=0644 shared\/policies\/space\.cedar \.\/shared\/policies\/$/m,
+  );
+  assert.ok(files.has('shared/space-permissions.js'));
+  assert.ok(files.has('shared/space-membership.js'));
+  assert.ok(files.has('shared/realtime-token.js'));
+  assert.ok(dockerfile.indexOf('--chmod=0644 yjs-server/*.js') < dockerfile.indexOf('USER node'));
 });
 
 test('baseline seeding waits for Lambda without retrying the invocation', () => {
@@ -310,6 +569,35 @@ test('release check accepts prerelease metadata but final mode requires a date',
   const final = run('node', ['scripts/release.mjs', 'check', version, '--final'], { cwd: fixture });
   assert.equal(final.status, 1);
   assert.match(final.stderr, /still has a TBD date/);
+});
+
+test('release check reports a missing changelog heading with the other errors', () => {
+  const fixture = mkdtempSync(join(tmpdir(), 'aidlc-release-check-heading-'));
+  try {
+    const version = '2.0.0';
+    mkdirSync(join(fixture, 'scripts'));
+    cpSync(join(root, 'scripts/release.mjs'), join(fixture, 'scripts/release.mjs'));
+    writeJson(join(fixture, 'package.json'), { name: 'aidlc', version, private: true });
+    writeJson(join(fixture, 'package-lock.json'), {
+      name: 'aidlc',
+      version: '1.9.0',
+      lockfileVersion: 3,
+      packages: { '': { name: 'aidlc', version: '1.9.0' } },
+    });
+    writeFileSync(join(fixture, 'CHANGELOG.md'), '# Changelog\n\n## [Unreleased]\n');
+
+    for (const flags of [[], ['--final']]) {
+      const checked = run('node', ['scripts/release.mjs', 'check', version, ...flags], {
+        cwd: fixture,
+      });
+      assert.equal(checked.status, 1, checked.stderr);
+      assert.match(checked.stderr, /ERROR: package-lock\.json root versions do not match/);
+      assert.match(checked.stderr, /ERROR: CHANGELOG\.md needs "## \[2\.0\.0\] - TBD"/);
+      assert.doesNotMatch(checked.stderr, /TypeError|invalid date|still has a TBD date/);
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
 });
 
 test('release preparation promotes preview metadata without losing changelog notes', () => {
@@ -421,6 +709,191 @@ test('Terraform plan inspection rejects protected deletion and allows the retire
   const accepted = run('node', [inspector, retiredPlan]);
   assert.equal(accepted.status, 0, accepted.stderr);
   assert.match(accepted.stdout, /Allowed retired v1 resource removal/);
+});
+
+test('Terraform plan inspection destroys protected resources only when the operator names them', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aidlc-plan-'));
+  const plan = join(dir, 'protected.json');
+  const pool = 'module.auth.aws_cognito_user_pool.main';
+  const table = 'module.dynamodb.aws_dynamodb_table.sessions';
+  writeJson(plan, {
+    resource_changes: [
+      { address: pool, type: 'aws_cognito_user_pool', change: { actions: ['delete', 'create'] } },
+      { address: table, type: 'aws_dynamodb_table', change: { actions: ['delete'] } },
+    ],
+  });
+  const inspect = (value, ...mode) =>
+    run('node', [inspector, plan, ...mode], { env: { AIDLC_ALLOW_DESTROY: value } });
+  const hint = `set AIDLC_ALLOW_DESTROY='${pool},${table}' for this run`;
+
+  // A general switch names no resource, so it allows none.
+  for (const value of ['', '0', '1', 'true']) {
+    const rejected = inspect(value);
+    assert.equal(rejected.status, 1, `AIDLC_ALLOW_DESTROY=${value}`);
+    assert.match(rejected.stderr, /protected persistent resources would be destroyed/);
+    assert.ok(rejected.stderr.includes(hint), rejected.stderr);
+  }
+  assert.doesNotMatch(inspect('').stderr, /not named/);
+
+  // The plan destroys one more resource than the operator named.
+  const grown = inspect(table);
+  assert.equal(grown.status, 1);
+  assert.ok(grown.stderr.includes(`${pool} (delete, create, not named in AIDLC_ALLOW_DESTROY)`));
+  assert.ok(grown.stderr.includes(`${table} (delete)\n`));
+  assert.ok(grown.stderr.includes(hint), grown.stderr);
+
+  // The printed value is accepted. A name the plan does not destroy changes nothing.
+  for (const value of [`${pool},${table}`, `${table}, ${pool},module.s3.aws_s3_bucket.artifacts`]) {
+    const allowed = inspect(value);
+    assert.equal(allowed.status, 0, allowed.stderr);
+    assert.match(allowed.stdout, /AIDLC_ALLOW_DESTROY names these protected persistent resources/);
+    assert.ok(allowed.stdout.includes(`${pool} (delete, create)\n`));
+    assert.ok(allowed.stdout.includes(`${table} (delete)\n`));
+    assert.doesNotMatch(allowed.stdout, /check passed/);
+  }
+
+  // Teardown preparation is a separate mode and stays as strict as before.
+  assert.equal(inspect(`${pool},${table}`, '--deletion-protection-only').status, 1);
+});
+
+test('the v1 installer deploy honors the destruction override like the v2 inspector', () => {
+  // deploy_v1 carries its own inline copy of the plan inspection; run that
+  // exact script so the documented AIDLC_ALLOW_DESTROY contract covers
+  // explicit v1 installs, downgrades, and reapplies too.
+  const inline = readFileSync(installer, 'utf8').match(
+    /deploy_v1\(\)[\s\S]*?node -e '([\s\S]+?)'\s+"\$plan_json"/,
+  );
+  assert.ok(inline, 'deploy_v1 inline plan inspector not found in scripts/install.sh');
+
+  const dir = mkdtempSync(join(tmpdir(), 'aidlc-v1-plan-'));
+  const plan = join(dir, 'plan.json');
+  const pool = 'module.auth.aws_cognito_user_pool.main';
+  const bucket = 'module.s3.aws_s3_bucket.artifacts';
+  writeJson(plan, {
+    resource_changes: [
+      { address: pool, type: 'aws_cognito_user_pool', change: { actions: ['delete'] } },
+      { address: bucket, type: 'aws_s3_bucket', change: { actions: ['delete'] } },
+      {
+        address: 'module.dynamodb.aws_dynamodb_table.agent_pool',
+        type: 'aws_dynamodb_table',
+        change: { actions: ['delete'] },
+      },
+    ],
+  });
+  const inspect = (value) =>
+    run('node', ['-e', inline[1], plan], { env: { AIDLC_ALLOW_DESTROY: value } });
+  const hint = `set AIDLC_ALLOW_DESTROY='${pool},${bucket}' for this run`;
+
+  for (const value of ['', '0', '1', 'true']) {
+    const rejected = inspect(value);
+    assert.equal(rejected.status, 1, `AIDLC_ALLOW_DESTROY=${value}`);
+    assert.match(rejected.stderr, /protected persistent resources would be destroyed/);
+    assert.ok(rejected.stderr.includes(hint), rejected.stderr);
+  }
+  assert.doesNotMatch(inspect('').stderr, /not named/);
+
+  // The plan destroys one more resource than the operator named.
+  const grown = inspect(pool);
+  assert.equal(grown.status, 1);
+  assert.ok(grown.stderr.includes(`${pool} (delete)\n`));
+  assert.ok(grown.stderr.includes(`${bucket} (delete, not named in AIDLC_ALLOW_DESTROY)`));
+  assert.ok(grown.stderr.includes(hint), grown.stderr);
+
+  const allowed = inspect(`${pool},${bucket}`);
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.match(allowed.stdout, /AIDLC_ALLOW_DESTROY names these protected persistent resources/);
+  assert.ok(allowed.stdout.includes(`${pool} (delete)\n`));
+  assert.ok(allowed.stdout.includes(`${bucket} (delete)\n`));
+  // The retired-pool exemption stays independent of the override.
+  assert.doesNotMatch(allowed.stdout + grown.stderr, /agent_pool/);
+});
+
+test('Terraform plan inspection allows deleting the Gateway grant retirement table, not replacing it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aidlc-plan-'));
+  const address = 'module.agentcore.aws_dynamodb_table.gateway_grant_retirements[0]';
+  const offPlan = join(dir, 'off.json');
+  const replacePlan = join(dir, 'replace.json');
+  writeJson(offPlan, {
+    resource_changes: [{ address, type: 'aws_dynamodb_table', change: { actions: ['delete'] } }],
+  });
+  writeJson(replacePlan, {
+    resource_changes: [
+      { address, type: 'aws_dynamodb_table', change: { actions: ['delete', 'create'] } },
+    ],
+  });
+
+  const accepted = run('node', [inspector, offPlan]);
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.match(accepted.stdout, /Allowed Gateway grant retirement table removal/);
+
+  const rejected = run('node', [inspector, replacePlan]);
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /protected persistent resources/);
+});
+
+test('Terraform plan inspection warns when the Neptune instance class changes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aidlc-neptune-class-plan-'));
+  const planWith = (name, before, after, afterUnknown = {}) => {
+    const path = join(dir, `${name}.json`);
+    writeJson(path, {
+      resource_changes: [
+        {
+          address: 'module.neptune.aws_neptune_cluster_instance.main',
+          type: 'aws_neptune_cluster_instance',
+          change: { actions: ['update'], before, after, after_unknown: afterUnknown },
+        },
+      ],
+    });
+    return path;
+  };
+
+  const queued = run('node', [
+    inspector,
+    planWith(
+      'queued',
+      { instance_class: 'db.t3.medium', apply_immediately: false },
+      { instance_class: 'db.r7g.large', apply_immediately: false },
+    ),
+  ]);
+  assert.equal(queued.status, 0, queued.stderr);
+  assert.match(
+    queued.stderr,
+    /changes from db\.t3\.medium to db\.r7g\.large; the graph database restarts at the next maintenance window/,
+  );
+
+  const immediate = run('node', [
+    inspector,
+    planWith(
+      'immediate',
+      { instance_class: 'db.t3.medium', apply_immediately: false },
+      { instance_class: 'db.t4g.medium', apply_immediately: true },
+    ),
+  ]);
+  assert.equal(immediate.status, 0, immediate.stderr);
+  assert.match(immediate.stderr, /restarts during this apply/);
+
+  const unknown = run('node', [
+    inspector,
+    planWith(
+      'unknown',
+      { instance_class: 'db.t3.medium', apply_immediately: false },
+      { apply_immediately: false },
+      { instance_class: true },
+    ),
+  ]);
+  assert.equal(unknown.status, 0, unknown.stderr);
+  assert.match(unknown.stderr, /to a class known after apply; the graph database restarts/);
+
+  const unchanged = run('node', [
+    inspector,
+    planWith(
+      'unchanged',
+      { instance_class: 'db.t3.medium', apply_immediately: false },
+      { instance_class: 'db.t3.medium', apply_immediately: true },
+    ),
+  ]);
+  assert.equal(unchanged.status, 0, unchanged.stderr);
+  assert.doesNotMatch(unchanged.stderr, /graph database restarts/);
 });
 
 test('Terraform teardown preparation only permits existing-resource protection updates', () => {
@@ -610,6 +1083,9 @@ fi
 if [[ "$1" == */initialize-agent-auth-inventory.mjs ]]; then
   exit 0
 fi
+if [[ "$1" == */prepare-aidlc-releases.mjs ]]; then
+  exit 0
+fi
 exec '${process.execPath}' "$@"
 `,
     { mode: 0o755 },
@@ -715,6 +1191,10 @@ if [[ "$1" == */initialize-agent-auth-inventory.mjs ]]; then
   printf 'initialize-inventory %s %s\\n' "$AWS_REGION" "$V2_PROCESS_TABLE" >> "$AIDLC_TERRAFORM_LOG"
   exit "\${AIDLC_FAKE_INVENTORY_EXIT:-0}"
 fi
+if [[ "$1" == */prepare-aidlc-releases.mjs ]]; then
+  printf 'prepare-releases %s %s\\n' "$AWS_REGION" "$SEED_BLOCKS_FUNCTION" >> "$AIDLC_TERRAFORM_LOG"
+  exit "\${AIDLC_FAKE_RELEASE_PREP_EXIT:-0}"
+fi
 exec '${process.execPath}' "$@"
 `,
     { mode: 0o755 },
@@ -782,6 +1262,8 @@ test('standalone deployment forwards --var overrides to terraform plan', () => {
       'app_domain=aidlc.example.com',
       '--var',
       'route53_zone_id=Z1234567890ABC',
+      '--var',
+      'aidlc_release_pinning=off',
     ],
     { env },
   );
@@ -796,6 +1278,7 @@ test('standalone deployment forwards --var overrides to terraform plan', () => {
   assert.match(planLine, /-var-file=\S+summary\.tfvars/);
   assert.match(planLine, /-var app_domain=aidlc\.example\.com/);
   assert.match(planLine, /-var route53_zone_id=Z1234567890ABC/);
+  assert.match(planLine, /-var aidlc_release_pinning=off/);
 });
 
 test('standalone deployment omits --var entirely when none are given', () => {
@@ -824,6 +1307,30 @@ test('standalone deployment can skip the post-apply baseline seed', () => {
   assert.equal(deployed.status, 0, deployed.stderr);
   assert.match(deployed.stdout, /Skipping AI-DLC default workflow/);
   assert.doesNotMatch(readFileSync(awsLog, 'utf8'), /lambda invoke/);
+});
+
+test('deployment prepares supported catalogs after apply even when baseline reseeding is skipped', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aidlc-deploy-releases-'));
+  const { env, terraformLog, planFile } = standaloneDeployEnv(dir);
+  const result = run('bash', [deployTerraform, 'summary', '--plan-file', planFile, '--skip-seed'], {
+    env,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const log = readFileSync(terraformLog, 'utf8');
+  assert.match(log, /prepare-releases eu-west-1 seed-summary/);
+  assert.ok(log.indexOf('apply ') < log.indexOf('prepare-releases '));
+});
+
+test('deployment fails visibly if a supported catalog cannot be prepared', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aidlc-deploy-releases-fail-'));
+  const { env, planFile } = standaloneDeployEnv(dir);
+  const result = run('bash', [deployTerraform, 'summary', '--plan-file', planFile], {
+    env: { ...env, AIDLC_FAKE_RELEASE_PREP_EXIT: '42' },
+  });
+  assert.equal(result.status, 42);
+  assert.doesNotMatch(result.stdout, /Infrastructure deployment complete/);
+  assert.match(result.stdout, /AI-DLC default workflow and building blocks applied/);
+  assert.match(result.stderr, /prepare-aidlc-releases\.mjs/);
 });
 
 test('deployment initializes inventory after apply even when baseline seeding is skipped', () => {
@@ -1493,6 +2000,9 @@ const createReleaseRepository = () => {
   execFileSync('git', ['init', '-q'], { cwd: repository });
   execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repository });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repository });
+  // Lightweight fixture tags and commits, whatever the developer's signing setup.
+  execFileSync('git', ['config', 'tag.gpgsign', 'false'], { cwd: repository });
+  execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: repository });
   mkdirSync(join(repository, 'terraform/environments'), { recursive: true });
   mkdirSync(join(repository, 'scripts'), { recursive: true });
   mkdirSync(join(repository, 'config'), { recursive: true });
@@ -1500,6 +2010,11 @@ const createReleaseRepository = () => {
   mkdirSync(join(repository, 'lambda/yjs-server'), { recursive: true });
   cpSync(join(root, 'scripts/sso-config.mjs'), join(repository, 'scripts/sso-config.mjs'));
   cpSync(join(root, 'config/platform-roles.json'), join(repository, 'config/platform-roles.json'));
+  mkdirSync(join(repository, 'lambda/shared'), { recursive: true });
+  cpSync(
+    join(root, 'lambda/shared/business-role-catalog.json'),
+    join(repository, 'lambda/shared/business-role-catalog.json'),
+  );
   writeJson(join(repository, 'frontend/package.json'), { name: 'frontend', private: true });
   writeFileSync(join(repository, 'lambda/yjs-server/server.js'), 'console.log("ready");\n');
   writeFileSync(
@@ -1564,6 +2079,87 @@ const managedEnv = (dir, repository) => {
     AIDLC_ADMIN_PASSWORD: 'NotStored123!',
   };
 };
+
+const passwordCases = JSON.parse(
+  readFileSync(join(root, 'frontend/src/lib/passwordPolicyCases.json'), 'utf8'),
+);
+
+test('installer password check matches the UI policy cases in any locale', () => {
+  const validator = readFileSync(installer, 'utf8').match(
+    /^validate_password\(\) \([\s\S]*?^\)$/m,
+  )?.[0];
+  assert.ok(validator, 'validate_password must be a subshell function in install.sh');
+  // A missing locale falls back to C silently, which would not test the pin.
+  const normalize = (name) => name.toLowerCase().replace(/[-_.]/g, '');
+  const available = new Set(
+    execFileSync('locale', ['-a'], { encoding: 'utf8' }).split('\n').map(normalize),
+  );
+  const locales = ['C', 'C.UTF-8', 'en_US.UTF-8'].filter((name) => available.has(normalize(name)));
+  assert.ok(
+    locales.some((name) => name !== 'C'),
+    'a UTF-8 locale is required for this test',
+  );
+  for (const locale of locales) {
+    for (const { password, valid, case: name } of passwordCases) {
+      const result = run('bash', ['-c', `${validator}\nvalidate_password "$1"`, 'bash', password], {
+        env: { LC_ALL: locale },
+      });
+      assert.equal(
+        result.status === 0,
+        valid,
+        `${name} (${JSON.stringify(password)}, LC_ALL=${locale})`,
+      );
+    }
+  }
+});
+
+test('installer refuses a password the user pool would reject before planning', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aidlc-password-'));
+  try {
+    const env = {
+      ...managedEnv(dir, createReleaseRepository()),
+      AIDLC_ADMIN_PASSWORD: 'Password1234€',
+    };
+    const result = run('bash', [installer, 'install', '--version', '2.0.0'], { env });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /AIDLC_ADMIN_PASSWORD does not meet the Cognito password policy/);
+    assert.equal(existsSync(join(env.XDG_DATA_HOME, 'collaborative-ai-dlc/current')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('installer says why it stops when the confirmation is not yes', () => {
+  const repository = createReleaseRepository();
+  for (const [input, proceeds] of [
+    ['yy\n', false],
+    ['no\n', false],
+    ['\n', false],
+    ['', false],
+    ['yes\n', true],
+    ['Y\n', true],
+  ]) {
+    const dir = mkdtempSync(join(tmpdir(), 'aidlc-confirm-'));
+    try {
+      const env = { ...managedEnv(dir, repository), AIDLC_YES: '0' };
+      const result = run('bash', [installer, 'install', '--version', '2.0.0'], { env, input });
+      const label = JSON.stringify(input);
+      assert.equal(result.status, proceeds ? 0 : 1, `${label}: ${result.stderr}`);
+      assert.equal(
+        /Cancelled \(answer y or yes to continue\)\./.test(result.stderr),
+        !proceeds,
+        label,
+      );
+      assert.equal(
+        existsSync(join(env.XDG_DATA_HOME, 'collaborative-ai-dlc/current')),
+        proceeds,
+        label,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
 
 test('installer selects a newer preview release by default', () => {
   const repository = createReleaseRepository();
@@ -1673,6 +2269,83 @@ test('installer tracks an explicitly selected branch by immutable commit', () =>
   assert.match(status.stdout, /Source:\s+aidlc-v2@[0-9a-f]{12} \(non-release\)/);
 });
 
+test('installer keeps Terraform providers in a plugin cache shared by its checkouts', () => {
+  const repository = createReleaseRepository();
+  const dir = mkdtempSync(join(tmpdir(), 'aidlc-plugin-cache-'));
+  // An empty value is unset for the installer, so an exported cache is ignored.
+  const env = { ...managedEnv(dir, repository), TF_PLUGIN_CACHE_DIR: '' };
+  const installed = run('bash', [installer, 'install', '--ref', 'aidlc-v2'], { env });
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.ok(
+    statSync(join(env.XDG_DATA_HOME, 'collaborative-ai-dlc/terraform-plugin-cache')).isDirectory(),
+  );
+
+  // Every command that runs Terraform exports the cache before it starts.
+  const source = readFileSync(installer, 'utf8');
+  for (const command of ['install_command', 'adopt_command', 'update_command', 'destroy_command']) {
+    const body = source.match(new RegExp(`^${command}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))?.[0];
+    assert.match(body ?? '', /^ {4}aws_environment\n {4}use_terraform_plugin_cache$/m, command);
+  }
+  const helper = source.match(/^use_terraform_plugin_cache\(\) \{[\s\S]*?^\}$/m)?.[0];
+  const exported = (extra) =>
+    run(
+      'bash',
+      ['-c', `${helper}\nuse_terraform_plugin_cache\nprintf '%s' "$TF_PLUGIN_CACHE_DIR"`],
+      {
+        env: { DATA_ROOT: join(dir, 'root'), TF_PLUGIN_CACHE_DIR: '', ...extra },
+      },
+    );
+  assert.equal(exported({}).stdout, join(dir, 'root/terraform-plugin-cache'));
+  // An operator's own cache is kept.
+  const own = join(dir, 'own-cache');
+  assert.equal(exported({ TF_PLUGIN_CACHE_DIR: own }).stdout, own);
+  assert.ok(statSync(own).isDirectory());
+});
+
+test('installer applies configuration changes on an unchanged tracked branch', () => {
+  const repository = createReleaseRepository();
+  const dir = mkdtempSync(join(tmpdir(), 'aidlc-ref-config-'));
+  const env = managedEnv(dir, repository);
+  const installed = run('bash', [installer, 'install', '--ref', 'aidlc-v2'], { env });
+  assert.equal(installed.status, 0, installed.stderr);
+  const currentLink = join(env.XDG_DATA_HOME, 'collaborative-ai-dlc/current');
+  const checkout = readlinkSync(currentLink);
+
+  // Without changes the update is still a no-op.
+  const unchanged = run('bash', [installer, 'update'], { env });
+  assert.equal(unchanged.status, 0, unchanged.stderr);
+  assert.match(unchanged.stdout, /Already on AI-DLC v[^ ]+ from aidlc-v2@/);
+
+  // Authentication options are applied although the branch did not move.
+  const ssoConfig = join(dir, 'sso.json');
+  writeJson(ssoConfig, {
+    providers: [
+      {
+        name: 'CorporateOIDC',
+        displayName: 'Corporate identity',
+        type: 'oidc',
+        issuerUrl: 'https://idp.example.com',
+        clientId: 'client-id',
+        clientSecretArn:
+          'arn:aws:secretsmanager:eu-central-1:111122223333:secret:aidlc/oidc-AbCdEf',
+        claims: { email: 'email' },
+      },
+    ],
+  });
+  const hybrid = run(
+    'bash',
+    [installer, 'update', '--auth-mode', 'hybrid', '--sso-config', ssoConfig],
+    { env },
+  );
+  assert.equal(hybrid.status, 0, hybrid.stderr);
+  assert.doesNotMatch(hybrid.stdout, /Already on/);
+  assert.equal(ssoTfvarsOf(env).auth_mode, 'hybrid');
+  assert.equal(ssoTfvarsOf(env).sso_providers.CorporateOIDC.display_name, 'Corporate identity');
+  assert.match(configOf(env), /AIDLC_AUTH_MODE=hybrid/);
+  assert.match(configOf(env), /AIDLC_REF=aidlc-v2/);
+  assert.equal(readlinkSync(currentLink), checkout);
+});
+
 const mockedCommandEnv = (dir, repository) => {
   const env = managedEnv(dir, repository);
   const bin = join(dir, 'bin');
@@ -1715,6 +2388,7 @@ case "$*" in
     ;;
   *"route53 get-hosted-zone"*) printf '%s\\n' "\${AIDLC_FAKE_ZONE_NAME:-example.com.}"; exit 0 ;;
   *"cloudfront list-distributions"*)
+    [[ -n "\${AIDLC_FAKE_NO_DISTRIBUTIONS:-}" ]] && exit 0
     printf '{"DistributionList":{"Items":%s}}\\n' "\${AIDLC_FAKE_DISTRIBUTIONS:-[]}"
     exit 0
     ;;
@@ -1835,6 +2509,10 @@ test('installer creates permanent administrators with v1 and v2 roles', () => {
   const update = run('bash', [installer, 'update', '--version', '2.0.0'], { env: upgradeEnv });
   assert.equal(update.status, 0, update.stderr);
   assert.match(update.stdout, /Application URL:\s+https:\/\/example\.invalid/);
+  assert.deepEqual(
+    update.stdout.match(/^Phase .+ took \d+m\d{2}s\.$/gm)?.map((line) => line.split(' took')[0]),
+    ['Phase checkout', 'Phase state backup', 'Phase plan', 'Phase apply', 'Phase frontend'],
+  );
   upgradeAws = readFileSync(upgradeEnv.AIDLC_AWS_LOG, 'utf8');
   assert.match(
     upgradeAws,
@@ -2137,6 +2815,247 @@ test('installer safely rewrites sed-sensitive managed tfvars values', () => {
   assert.equal(existsSync(`${tfvarsPath}.bak`), false);
 });
 
+test('installer deploys an unchanged release again only with --reapply', () => {
+  const repository = createReleaseRepository();
+  // Record every deployment and whether it read the edited variables file.
+  writeFileSync(
+    join(repository, 'scripts/deploy-terraform.sh'),
+    [
+      '#!/usr/bin/env bash',
+      'printf "%s %s\\n" "$3" "$(grep -c bedrock_gateway_url "$AIDLC_CONFIG_DIR/environments/$1.tfvars")" >> "$AIDLC_DEPLOY_LOG"',
+      'if [[ "$3" == apply ]]; then exit "${AIDLC_FAKE_APPLY_EXIT:-0}"; fi',
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  writeJson(join(repository, 'package.json'), { name: 'aidlc', version: '2.2.0', private: true });
+  execFileSync('git', ['add', '.'], { cwd: repository });
+  execFileSync('git', ['commit', '-qm', 'v2.2'], { cwd: repository });
+  execFileSync('git', ['tag', 'v2.2.0'], { cwd: repository });
+
+  const dir = mkdtempSync(join(tmpdir(), 'aidlc-reapply-'));
+  const env = { ...mockedCommandEnv(dir, repository), AIDLC_DEPLOY_LOG: join(dir, 'deploy.log') };
+  const deployments = () => readFileSync(env.AIDLC_DEPLOY_LOG, 'utf8').trim().split('\n');
+  const currentLink = join(env.XDG_DATA_HOME, 'collaborative-ai-dlc/current');
+
+  const installed = run('bash', [installer, 'install'], { env });
+  assert.equal(installed.status, 0, installed.stderr);
+  const checkout = readlinkSync(currentLink);
+  assert.match(checkout, /releases\/v2\.2\.0$/);
+  assert.deepEqual(deployments(), ['plan 0', 'apply 0']);
+  assert.deepEqual(installed.stdout.match(/^Phase \w+ took/gm), [
+    'Phase plan took',
+    'Phase apply took',
+  ]);
+
+  appendFileSync(
+    join(env.XDG_CONFIG_HOME, 'collaborative-ai-dlc/terraform/environments/dev.tfvars'),
+    'bedrock_gateway_url = "https://gateway.example.com"\n',
+  );
+
+  const unchanged = run('bash', [installer, 'update'], { env });
+  assert.equal(unchanged.status, 0, unchanged.stderr);
+  assert.match(unchanged.stdout, /Already on AI-DLC v2\.2\.0\. .*update --reapply/);
+  assert.deepEqual(deployments(), ['plan 0', 'apply 0']);
+
+  const reapplied = run('bash', [installer, 'update', '--reapply'], { env });
+  assert.equal(reapplied.status, 0, reapplied.stderr);
+  assert.match(reapplied.stdout, /Update from AI-DLC v2\.2\.0 complete/);
+  assert.deepEqual(deployments(), ['plan 0', 'apply 0', 'plan 1', 'apply 1']);
+  assert.equal(readlinkSync(currentLink), checkout);
+
+  // A failed phase stops the update with its own status and prints no time for it.
+  const failedApply = run('bash', [installer, 'update', '--reapply'], {
+    env: { ...env, AIDLC_FAKE_APPLY_EXIT: '3' },
+  });
+  assert.equal(failedApply.status, 3, failedApply.stderr);
+  assert.match(failedApply.stdout, /^Phase plan took/m);
+  assert.doesNotMatch(failedApply.stdout, /^Phase (apply|frontend) took/m);
+  assert.doesNotMatch(failedApply.stdout, /Update from AI-DLC v2\.2\.0 complete/);
+
+  // A tracked branch whose commit has not moved behaves the same way.
+  const refEnv = managedEnv(mkdtempSync(join(tmpdir(), 'aidlc-reapply-ref-')), repository);
+  const tracked = run('bash', [installer, 'install', '--ref', 'aidlc-v2'], { env: refEnv });
+  assert.equal(tracked.status, 0, tracked.stderr);
+  const sameCommit = run('bash', [installer, 'update'], { env: refEnv });
+  assert.equal(sameCommit.status, 0, sameCommit.stderr);
+  assert.match(
+    sameCommit.stdout,
+    /Already on AI-DLC v2\.0\.0 from aidlc-v2@[0-9a-f]{12}\. .*update --reapply/,
+  );
+  const reappliedRef = run('bash', [installer, 'update', '--reapply'], { env: refEnv });
+  assert.equal(reappliedRef.status, 0, reappliedRef.stderr);
+  assert.match(reappliedRef.stdout, /Update from AI-DLC v2\.0\.0 complete/);
+});
+
+// Answers only the ISO week format the scripts must use (%G-W%V, not
+// %Y-W%U), with a fixed week; other date calls go to the real date.
+const stubIsoWeek = (bin) =>
+  writeFileSync(
+    join(bin, 'date'),
+    [
+      '#!/usr/bin/env bash',
+      'if [[ "$*" == "-u +%G-W%V" ]]; then printf "%s\\n" "$AIDLC_FAKE_ISO_WEEK"; exit 0; fi',
+      '[[ "$*" == *%V* || "$*" == *%U* || "$*" == *%W* ]] && exit 98',
+      'exec /bin/date "$@"',
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+
+test('installer refreshes OS packages only on request and persists the epoch', () => {
+  const repository = createReleaseRepository();
+  writeFileSync(
+    join(repository, 'scripts/deploy-terraform.sh'),
+    [
+      '#!/usr/bin/env bash',
+      'tfvars="$AIDLC_CONFIG_DIR/environments/$1.tfvars"',
+      'epoch="$(sed -nE \'s/^os_packages_epoch = "(.*)"$/\\1/p\' "$tfvars")"',
+      'printf "%s %s\\n" "$3" "${epoch:-none}" >> "$AIDLC_DEPLOY_LOG"',
+      '[[ "$3" == "${AIDLC_FAIL_PHASE:-}" ]] && exit 42',
+      'exit 0',
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    join(repository, 'terraform/variables.tf'),
+    'variable "os_packages_epoch" {\n  type    = string\n  default = ""\n}\n',
+  );
+  writeJson(join(repository, 'package.json'), { name: 'aidlc', version: '2.2.0', private: true });
+  execFileSync('git', ['add', '.'], { cwd: repository });
+  execFileSync('git', ['commit', '-qm', 'v2.2'], { cwd: repository });
+  execFileSync('git', ['tag', 'v2.2.0'], { cwd: repository });
+
+  const dir = mkdtempSync(join(tmpdir(), 'aidlc-os-refresh-'));
+  const base = mockedCommandEnv(dir, repository);
+  stubIsoWeek(join(dir, 'bin'));
+  const env = {
+    ...base,
+    AIDLC_DEPLOY_LOG: join(dir, 'deploy.log'),
+    AIDLC_FAKE_ISO_WEEK: '2026-W53',
+  };
+  const tfvars = join(
+    env.XDG_CONFIG_HOME,
+    'collaborative-ai-dlc/terraform/environments/dev.tfvars',
+  );
+  const pending = join(env.XDG_DATA_HOME, 'collaborative-ai-dlc/os-packages-refresh.pending');
+  const deployments = () => readFileSync(env.AIDLC_DEPLOY_LOG, 'utf8').trim().split('\n');
+  const update = (args, extra = {}) =>
+    run('bash', [installer, 'update', ...args], { env: { ...env, ...extra } });
+
+  const installed = run('bash', [installer, 'install'], { env });
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.deepEqual(deployments(), ['plan none', 'apply none']);
+
+  // A plain update of an unchanged release stays a no-op and sets no epoch.
+  const unchanged = update([]);
+  assert.equal(unchanged.status, 0, unchanged.stderr);
+  assert.match(unchanged.stdout, /Already on AI-DLC v2\.2\.0\./);
+  assert.doesNotMatch(readFileSync(tfvars, 'utf8'), /os_packages_epoch/);
+
+  const refreshed = update(['--refresh-os-packages']);
+  assert.equal(refreshed.status, 0, refreshed.stderr);
+  assert.match(refreshed.stdout, /Update from AI-DLC v2\.2\.0 complete/);
+  assert.deepEqual(deployments().slice(2), ['plan 2026-W53', 'apply 2026-W53']);
+  assert.match(readFileSync(tfvars, 'utf8'), /^os_packages_epoch = "2026-W53"$/m);
+  assert.equal(existsSync(pending), false);
+
+  // The same week keeps the same epoch, so the images are not built again.
+  const sameWeek = update(['--refresh-os-packages']);
+  assert.equal(sameWeek.status, 0, sameWeek.stderr);
+  assert.deepEqual(deployments().slice(4), ['plan 2026-W53', 'apply 2026-W53']);
+
+  // A plain reapply in a later week deploys the persisted epoch untouched.
+  const reapplied = update(['--reapply'], { AIDLC_FAKE_ISO_WEEK: '2027-W01' });
+  assert.equal(reapplied.status, 0, reapplied.stderr);
+  assert.deepEqual(deployments().slice(6), ['plan 2026-W53', 'apply 2026-W53']);
+
+  // A failed refresh is retried with its own epoch after the week changes.
+  const failed = update(['--refresh-os-packages'], {
+    AIDLC_FAKE_ISO_WEEK: '2027-W01',
+    AIDLC_FAIL_PHASE: 'apply',
+  });
+  assert.notEqual(failed.status, 0);
+  assert.match(readFileSync(pending, 'utf8'), /^2027-W01\n\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\n$/);
+  const retried = update(['--refresh-os-packages'], { AIDLC_FAKE_ISO_WEEK: '2027-W02' });
+  assert.equal(retried.status, 0, retried.stderr);
+  assert.match(
+    retried.stdout,
+    /Resuming the unfinished OS package refresh for epoch 2027-W01, started \d{4}-/,
+  );
+  assert.ok(retried.stdout.includes(`delete ${pending}`), retried.stdout);
+  assert.deepEqual(deployments().slice(8), [
+    'plan 2027-W01',
+    'apply 2027-W01',
+    'plan 2027-W01',
+    'apply 2027-W01',
+  ]);
+  assert.equal(existsSync(pending), false);
+
+  // A corrupted marker is discarded instead of reaching the tfvars file.
+  writeFileSync(pending, 'not a valid epoch; rm -rf /\n');
+  const invalid = update(['--refresh-os-packages'], { AIDLC_FAKE_ISO_WEEK: '2027-W03' });
+  assert.equal(invalid.status, 0, invalid.stderr);
+  assert.match(invalid.stderr, /ignoring the invalid OS package refresh marker/);
+  assert.deepEqual(deployments().slice(-2), ['plan 2027-W03', 'apply 2027-W03']);
+  assert.doesNotMatch(invalid.stderr, /pinned images/);
+
+  // Pinned tags are not rebuilt, so the refresh says so before deploying.
+  writeFileSync(
+    tfvars,
+    `${readFileSync(tfvars, 'utf8')}agentcore_image_tag = "1.2.3"\nyjs_image_tag = null\n`,
+  );
+  const pinned = update(['--refresh-os-packages'], { AIDLC_FAKE_ISO_WEEK: '2027-W04' });
+  assert.equal(pinned.status, 0, pinned.stderr);
+  assert.ok(
+    pinned.stderr.includes(`does not rebuild pinned images (agentcore in ${tfvars})`),
+    pinned.stderr,
+  );
+});
+
+test('tfvars_upsert appends on a new line when the file lacks a final newline', () => {
+  const upsert = readFileSync(installer, 'utf8').match(/^tfvars_upsert\(\) \{[\s\S]*?^\}$/m)?.[0];
+  assert.ok(upsert, 'tfvars_upsert must be a function in install.sh');
+  const dir = mkdtempSync(join(tmpdir(), 'aidlc-upsert-'));
+  const file = join(dir, 'dev.tfvars');
+  for (const [initial, expected] of [
+    ['region = "a"', 'region = "a"\nos_packages_epoch = "2026-W48"\n'],
+    ['region = "a"\n', 'region = "a"\nos_packages_epoch = "2026-W48"\n'],
+    ['', 'os_packages_epoch = "2026-W48"\n'],
+  ]) {
+    writeFileSync(file, initial);
+    const result = run('bash', [
+      '-c',
+      `${upsert}\ntfvars_upsert "$1" os_packages_epoch '"2026-W48"'`,
+      'upsert',
+      file,
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(file, 'utf8'), expected);
+  }
+});
+
+test('installer refuses an OS package refresh the release cannot apply', () => {
+  const repository = createReleaseRepository();
+  const dir = mkdtempSync(join(tmpdir(), 'aidlc-os-refresh-old-'));
+  const env = { ...managedEnv(dir, repository), AIDLC_FAKE_ISO_WEEK: '2026-W48' };
+  const installed = run('bash', [installer, 'install', '--version', '2.0.0'], { env });
+  assert.equal(installed.status, 0, installed.stderr);
+  const refused = run(
+    'bash',
+    [installer, 'update', '--version', '2.0.0', '--refresh-os-packages'],
+    {
+      env,
+    },
+  );
+  assert.equal(refused.status, 2, refused.stderr);
+  assert.match(refused.stderr, /does not support --refresh-os-packages/);
+  const onInstall = run('bash', [installer, 'install', '--refresh-os-packages'], { env });
+  assert.equal(onInstall.status, 2);
+  assert.match(onInstall.stderr, /only supported with update/);
+});
+
 test('installer carries the custom domain across an update and can remove it', () => {
   const repository = createReleaseRepository();
   writeJson(join(repository, 'package.json'), { name: 'aidlc', version: '2.2.0', private: true });
@@ -2343,6 +3262,30 @@ test('installer preflight validates the certificate, zone and hostname availabil
     },
   });
   assert.equal(readopted.status, 0, readopted.stderr);
+});
+
+test('installer preflight accepts an account without CloudFront distributions', () => {
+  const repository = createReleaseRepository();
+  const dir = mkdtempSync(join(tmpdir(), 'aidlc-domain-no-distributions-'));
+  const env = mockedCommandEnv(dir, repository);
+  // AWS CLI v2 pagination prints nothing at all when the list is empty.
+  const installed = run(
+    'bash',
+    [
+      installer,
+      'install',
+      '--version',
+      '2.0.0',
+      '--domain',
+      'aidlc.example.com',
+      '--hosted-zone-id',
+      'Z1234567890ABC',
+    ],
+    { env: { ...env, AIDLC_FAKE_NO_DISTRIBUTIONS: '1' } },
+  );
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.match(installed.stdout, /Custom domain:\s+aidlc\.example\.com/);
+  assert.match(readFileSync(env.AIDLC_AWS_LOG, 'utf8'), /cloudfront list-distributions/);
 });
 
 test('installer prints external DNS records when Route53 is not managed', () => {

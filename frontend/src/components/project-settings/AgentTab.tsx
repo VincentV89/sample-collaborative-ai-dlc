@@ -12,7 +12,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { Bot, CheckCircle2, ChevronRight, Cpu, ExternalLink, Plug } from 'lucide-react';
+import { Bot, CheckCircle2, ChevronRight, Cpu, ExternalLink, Languages, Plug } from 'lucide-react';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { cn } from '@/lib/utils';
 import {
@@ -22,17 +22,27 @@ import {
   type CliModels,
   type TierModels,
 } from '@/services/projects';
-import { agentsService, type AgentModel, type RuntimeCliStatus } from '@/services/agents';
+import {
+  agentsService,
+  type AgentModel,
+  type ModelListSources,
+  type RuntimeCliStatus,
+} from '@/services/agents';
 import { invalidateProjects } from '@/hooks/useProjectsCache';
 import { SettingsCard } from '@/components/settings/SettingsCard';
 import { ConfigStatusBadge } from '@/components/settings/ConfigStatusBadge';
 import { SaveStatusButton, type SaveResult } from '@/components/settings/SaveStatusButton';
 import { CustomMcpServersSection } from '@/components/settings/CustomMcpServersSection';
 import { CustomRulesSection } from '@/components/settings/CustomRulesSection';
+import { ConversationLanguageField } from '@/components/ConversationLanguageField';
 import { TierModelsSection, canonicalTierModels } from '@/components/settings/TierModelsSection';
+import { UnpricedModelNote } from '@/components/settings/UnpricedModelNote';
+import { CachedModelListNote } from '@/components/settings/CachedModelListNote';
 import { AgentCredentialScopeCard } from '@/components/settings/AgentCredentialScopeCard';
 import type { CustomRule } from '@/services/projects';
-import { AGENT_CLIS, AGENT_CLI_METADATA } from '@/lib/agentCli';
+import { AGENT_CLIS, AGENT_CLI_METADATA, modelListSources } from '@/lib/agentCli';
+import { conversationLanguageLabel, resolveConversationLanguage } from '@/lib/conversationLanguage';
+import { BEDROCK_GATEWAY_UNAVAILABLE } from '@/lib/bedrockGateway';
 
 // Radix Select can't hold an empty-string value, so the "use the default" choice
 // carries this sentinel; it maps back to '' (cleared override) on change.
@@ -54,6 +64,8 @@ export function AgentTab({ project, canEdit, onProjectUpdated }: Props) {
     codex: true,
   });
   const [modelOptions, setModelOptions] = useState<Partial<Record<AgentCli, AgentModel[]>>>({});
+  // A list the backend could not read now and served from its cache says so.
+  const [modelSources, setModelSources] = useState<ModelListSources>({});
   const [runtimeClis, setRuntimeClis] = useState<RuntimeCliStatus[] | null>(null);
   // CLIs a platform admin disabled — they can't become the recommendation.
   const [disabledClis, setDisabledClis] = useState<AgentCli[]>([]);
@@ -67,6 +79,7 @@ export function AgentTab({ project, canEdit, onProjectUpdated }: Props) {
   const [globalMcpServerSecretRefs, setGlobalMcpServerSecretRefs] = useState<
     Record<string, string[]>
   >({});
+  const [mcpGatewayOnly, setMcpGatewayOnly] = useState(false);
 
   // Form state
   const [editAgentCli, setEditAgentCli] = useState<AgentCli>(project.agentCli ?? 'kiro');
@@ -84,6 +97,26 @@ export function AgentTab({ project, canEdit, onProjectUpdated }: Props) {
   const [savingModels, setSavingModels] = useState(false);
   const [modelsResult, setModelsResult] = useState<SaveResult>(null);
   const [modelsError, setModelsError] = useState<string | null>(null);
+
+  // Output language for agent prose (#784), chosen in the shared picker (a
+  // listed language or any other BCP 47 tag); the backend re-resolves and
+  // stores the names.
+  const [editLanguageTag, setEditLanguageTag] = useState(project.conversationLanguage?.tag ?? '');
+  const [savingLanguage, setSavingLanguage] = useState(false);
+  const [languageResult, setLanguageResult] = useState<SaveResult>(null);
+  const [languageError, setLanguageError] = useState<string | null>(null);
+  // The picker's Other field holds a tag that failed validation: saving now
+  // would store the previous tag instead.
+  const [languageInvalid, setLanguageInvalid] = useState(false);
+  // Resync when the component survives a project switch — the only state here
+  // snapshotted from the project prop rather than read in render.
+  useEffect(() => {
+    setEditLanguageTag(project.conversationLanguage?.tag ?? '');
+    setLanguageResult(null);
+    setLanguageError(null);
+    setLanguageInvalid(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.id]);
 
   // Custom MCP servers (raw JSON string) + custom agent rules (uploaded .md).
   const [customMcpServers, setCustomMcpServers] = useState('{}');
@@ -105,6 +138,7 @@ export function AgentTab({ project, canEdit, onProjectUpdated }: Props) {
         if (c.runtimeClis) setRuntimeClis(c.runtimeClis);
         setDisabledClis(c.disabledClis ?? []);
         if (c.models) setModelOptions(c.models);
+        setModelSources(modelListSources(c.models));
       })
       .catch(() => {
         /* non-fatal — keep empty runtime status and model options */
@@ -115,6 +149,7 @@ export function AgentTab({ project, canEdit, onProjectUpdated }: Props) {
         setGlobalCliModels(settings.cliModels || {});
         setGlobalMcpServerNames(settings.customMcpServerNames || []);
         setGlobalMcpServerSecretRefs(settings.globalMcpServerSecretRefs || {});
+        setMcpGatewayOnly(settings.runtimeMcpCredentials === 'gateway_only');
       })
       .catch(() => {
         /* non-fatal — placeholders fall back to generic defaults */
@@ -159,7 +194,7 @@ export function AgentTab({ project, canEdit, onProjectUpdated }: Props) {
       });
   }, [project.id]);
 
-  // MCP secrets are owner/admin-only on the backend, so only fetch when canEdit.
+  // MCP secrets are owner-only on the backend, so only fetch when canEdit.
   useEffect(() => {
     if (!canEdit) return;
     projectsService
@@ -187,6 +222,7 @@ export function AgentTab({ project, canEdit, onProjectUpdated }: Props) {
     if (rt.available) return null;
     if (!rt.installed) return 'not installed';
     if (!rt.authed) return 'no credentials';
+    if (rt.unavailableReason === 'bedrock-gateway') return BEDROCK_GATEWAY_UNAVAILABLE;
     return 'not available';
   };
   // The model that will actually run for the SELECTED CLI: the project override,
@@ -244,6 +280,37 @@ export function AgentTab({ project, canEdit, onProjectUpdated }: Props) {
     }
   };
 
+  const saveLanguage = async () => {
+    if (languageInvalid) {
+      setLanguageError('Enter a valid language tag before saving');
+      setLanguageResult('error');
+      return;
+    }
+    const resolved = resolveConversationLanguage(editLanguageTag);
+    if ('error' in resolved) {
+      setLanguageError(resolved.error);
+      setLanguageResult('error');
+      return;
+    }
+    setSavingLanguage(true);
+    setLanguageResult(null);
+    try {
+      const saved = await projectsService.update(project.id, {
+        conversationLanguage: resolved.value?.tag ?? null,
+      });
+      const next = saved.conversationLanguage ?? resolved.value ?? null;
+      onProjectUpdated({ conversationLanguage: next });
+      setEditLanguageTag(next?.tag ?? '');
+      setLanguageResult('saved');
+    } catch (err) {
+      setLanguageError(err instanceof Error ? err.message : 'Failed to update output language');
+      setLanguageResult('error');
+    } finally {
+      setSavingLanguage(false);
+      setTimeout(() => setLanguageResult((prev) => (prev === 'saved' ? null : prev)), 4000);
+    }
+  };
+
   const saveCustomMcpServers = async (value: string) => {
     await projectsService.updateCustomMcpServers(project.id, value);
     setCustomMcpServers(value);
@@ -271,7 +338,13 @@ export function AgentTab({ project, canEdit, onProjectUpdated }: Props) {
   return (
     <div className="space-y-6">
       {canEdit && (
-        <AgentCredentialScopeCard key={project.id} scope="space" projectId={project.id} />
+        <AgentCredentialScopeCard
+          key={project.id}
+          scope="space"
+          projectId={project.id}
+          presentation="disclosure"
+          requiredProviders={[AGENT_CLI_METADATA[project.agentCli ?? 'kiro'].credentialProvider]}
+        />
       )}
 
       <SettingsCard
@@ -443,6 +516,15 @@ export function AgentTab({ project, canEdit, onProjectUpdated }: Props) {
                       disabled={!isEditable || savingModels}
                     />
                   )}
+                  <UnpricedModelNote
+                    options={options}
+                    selected={current}
+                    data-testid={`model-unpriced-${cli}`}
+                  />
+                  <CachedModelListNote
+                    source={modelSources[cli]}
+                    data-testid={`model-source-${cli}`}
+                  />
                 </div>
               );
             })}
@@ -487,6 +569,7 @@ export function AgentTab({ project, canEdit, onProjectUpdated }: Props) {
                     value={editTierModels}
                     onChange={setEditTierModels}
                     modelOptions={modelOptions}
+                    modelSources={modelSources}
                     modelsLoaded={runtimeClis !== null || Object.keys(modelOptions).length > 0}
                     disabled={!canEdit || savingModels}
                     idPrefix="project"
@@ -508,7 +591,46 @@ export function AgentTab({ project, canEdit, onProjectUpdated }: Props) {
         </div>
       </SettingsCard>
 
-      {/* Custom MCP servers — owner/admin get the full editor; members get a
+      <SettingsCard
+        icon={<Languages />}
+        title="Output Language"
+        description="The language agents use for artifacts, questions, summaries and review findings. Code, identifiers and commit messages stay in English. Default (not set) keeps the current behaviour."
+      >
+        {canEdit ? (
+          <div className="flex items-start gap-3">
+            <div className="flex-1">
+              <ConversationLanguageField
+                key={project.id}
+                id="conversation-language"
+                label="Language"
+                value={editLanguageTag || null}
+                note="Applies to intents created after saving."
+                onInvalidChange={setLanguageInvalid}
+                onChange={(tag) => {
+                  setEditLanguageTag(tag ?? '');
+                  setLanguageResult(null);
+                  setLanguageError(null);
+                }}
+              />
+            </div>
+            <div className="pt-6">
+              <SaveStatusButton
+                onClick={saveLanguage}
+                saving={savingLanguage}
+                label="Save Language"
+                result={languageResult}
+                errorMessage={languageError}
+              />
+            </div>
+          </div>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            {conversationLanguageLabel(project.conversationLanguage) ?? 'Not set'}
+          </p>
+        )}
+      </SettingsCard>
+
+      {/* Custom MCP servers — owner get the full editor; members get a
           read-only list of server names (the raw config may carry secrets). */}
       {canEdit ? (
         <>
@@ -522,6 +644,7 @@ export function AgentTab({ project, canEdit, onProjectUpdated }: Props) {
             mcpSecretsSet={projectMcpSecretsSet}
             onSaveSecrets={saveProjectMcpSecrets}
             globalServerSecretRefs={globalMcpServerSecretRefs}
+            gatewayOnly={mcpGatewayOnly}
             description="Custom MCP servers injected into this space's agent sessions."
           />
 
@@ -557,7 +680,7 @@ export function AgentTab({ project, canEdit, onProjectUpdated }: Props) {
       )}
 
       {/* Custom rules (steering docs) — visible to all members read-only; only
-          owners/admins get upload/delete controls and download URLs. */}
+          owners get upload/delete controls and download URLs. */}
       <CustomRulesSection
         docs={customRules}
         onPresign={presignCustomRules}

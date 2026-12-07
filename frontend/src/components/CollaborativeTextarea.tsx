@@ -1,3 +1,4 @@
+import { useSpacePermissions } from '@/contexts/SpacePermissionsContext';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { defaultKeymap } from '@codemirror/commands';
 import { Compartment, EditorState, Prec } from '@codemirror/state';
@@ -66,9 +67,13 @@ const editorTheme = EditorView.theme({
   '.cm-cursor, .cm-dropCursor': {
     borderLeftColor: 'currentColor',
   },
-  '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': {
-    backgroundColor: 'color-mix(in oklab, var(--ring) 24%, transparent)',
-  },
+  // The focused selector repeats CodeMirror's base-theme selector so it wins on
+  // specificity; a shorter one loses to the base light-theme colour (#d7d4f0),
+  // which leaves light text unreadable in the dark theme.
+  '.cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground':
+    {
+      backgroundColor: 'var(--selection)',
+    },
   '.cm-placeholder': {
     color: 'var(--muted-foreground)',
     opacity: '1',
@@ -116,7 +121,7 @@ export function CollaborativeTextarea({
   value = '',
   onChange,
   onCursorChange,
-  disabled = false,
+  disabled: disabledProp = false,
   placeholder,
   className,
   rows = 4,
@@ -124,6 +129,8 @@ export function CollaborativeTextarea({
   onFocus,
   onBlur,
 }: Props) {
+  const { readOnly } = useSpacePermissions();
+  const disabled = disabledProp || readOnly;
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onFocusRef = useRef(onFocus);
@@ -320,7 +327,7 @@ export function CollaborativeTextarea({
         ref={hostRef}
         data-collaborative-editor
         className={cn(
-          'w-full overflow-hidden focus-within:border-ring focus-within:outline-none',
+          'w-full overflow-hidden focus-within:border-ring focus-within:outline-none focus-within:ring-1 focus-within:ring-ring',
           disabled && 'cursor-not-allowed opacity-50',
           className,
         )}

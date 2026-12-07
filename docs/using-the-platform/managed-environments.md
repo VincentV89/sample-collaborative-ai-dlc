@@ -12,6 +12,21 @@ DOCX, and XLSX files already present in their workspace. Agents invoke
 `markitdown path/to/document.pdf` when needed; the platform does not run an
 automatic conversion step.
 
+Standard does not build an image of its own: it uses the core AgentCore image.
+Its **Image check** shows that image's ECR scan, read when the environments
+service starts, on the published revision and on a core update that is waiting
+to be published. Basic scanning scans the image once, on push; with ECR enhanced
+scanning, later rescans show up as well, with the counts of up to five pages of
+the scan result. A larger result, or one whose later pages are not read within
+about ten seconds, is shown as partial counts; if the first page is not read in
+that time, the check shows no scan.
+
+A deployment update that rebuilds the core image, including an
+[OS package refresh](../getting-started/setup.md#refresh-os-packages), stages a
+core update for Standard; new intents use it only after it is published.
+Environments built from an earlier core image keep its OS packages until a new
+revision is built and published.
+
 Java, Go, Rust, Maven, and Gradle are shipped as tool definitions, not as
 predefined JVM, Go, Rust, or Polyglot environments. Administrators can add other
 tools, such as a .NET SDK, without changing the application source.
@@ -54,7 +69,7 @@ The managed build views are under **Admin -> Environments** and require the
 - **Tools** imports, builds, verifies, publishes, and recommends tool versions.
 - **Environments** composes published tool versions into runtime images.
 
-Space Owners and Admins select a published environment under **Space
+Space Owners select a published environment under **Space
 Settings -> Environment**. Space Members can see the assignment but cannot
 change it.
 
@@ -88,10 +103,10 @@ definitions:
 | Tool           | Initial version | Dependency       |
 | -------------- | --------------- | ---------------- |
 | Java JDK       | `21.0.8`        | None             |
-| Go SDK         | `1.24.6`        | None             |
-| Rust Toolchain | `1.89.0`        | None             |
-| Apache Maven   | `3.9.11`        | Recommended Java |
-| Gradle         | `9.0.0`         | Recommended Java |
+| Go SDK         | `1.27.4`        | None             |
+| Rust Toolchain | `1.100.0`       | None             |
+| Apache Maven   | `3.9.16`        | Recommended Java |
+| Gradle         | `9.9.3`         | Recommended Java |
 
 The scheduled bootstrap queues independent initial versions for import. Maven
 and Gradle remain drafts until Java has a published recommended version because
@@ -124,7 +139,7 @@ URL, and **Open ECR** is available after the image exists.
 | `QUEUED`          | CodeBuild has been requested.                                                                | Wait or open **CodeBuild logs**                    |
 | `BUILDING`        | Source import, installation, normalization, and functional checks are running.               | Open **CodeBuild logs**                            |
 | `SCANNING`        | The immutable OCI artifact exists and ECR scan results are being evaluated.                  | Wait or open **ECR**                               |
-| `SECURITY_REVIEW` | Critical or High findings, or a scan limitation, require an explicit administrator decision. | Review the findings or scan limitation             |
+| `SECURITY_REVIEW` | Critical or High findings, or a scan limitation, require an explicit administrator decision. | Review the findings or the scan limitation         |
 | `READY`           | Source, artifact, scan decision, and verification evidence are complete.                     | **Publish**                                        |
 | `PUBLISHED`       | The immutable version can be selected by environments.                                       | **Make recommended** when it should be the default |
 | `FAILED`          | Import, installation, scan processing, or verification failed.                               | Inspect the error, edit, or retry                  |
@@ -303,7 +318,11 @@ a published recommended version of that architecture
 (`TOOL_RECOMMENDED_DEPENDENCY_MISSING`), and a dependency of the other
 architecture is rejected (`TOOL_ARCHITECTURE_MISMATCH`). The platform rejects missing families, self-dependencies,
 dependency cycles, executable collisions, package-version conflicts, and
-environment-variable conflicts.
+environment-variable conflicts. Versions that use the Maven or Gradle
+verification preset must depend on the `java` family. A version without it is
+rejected when it is created, edited, built, or retried: edit a draft or failed
+version to add the dependency, or add a new version. Add other JDK
+distributions as versions of that family rather than as a separate family.
 
 #### Custom verification
 
@@ -396,15 +415,45 @@ normalized artifacts that intentionally contain no operating-system package
 database. Those versions also move to `SECURITY_REVIEW` with the scanner
 limitation retained as evidence.
 
+With ECR enhanced scanning (Amazon Inspector), findings reach ECR some time
+after Inspector completes a scan. A tool version or environment revision
+therefore stays in `SCANNING` until five minutes after the scan completed. Its
+severity counts then add up every page of the scan result; a result too large
+to read in full also moves to `SECURITY_REVIEW`.
+
+The evidence lists up to 100 findings, the most severe of every page read,
+with a link to the image in the ECR console for the complete list. For a
+result too large to read in full, the evidence and the acceptance confirmation
+say that the counts are partial and that the unread findings may include
+Critical or High vulnerabilities, and the validation evidence of an accepted
+revision records the scan as `ACCEPTED`.
+
 The administrator can:
 
 - Leave the version unpublished and remediate its source or dependencies.
 - Choose **Review package findings** when Critical or High package findings
   were detected, then explicitly continue to record the decision and move the
   version to `READY`.
-- Choose **Continue without scan** when ECR cannot inspect the artifact format.
-  The dialog explains that this is a scanner limitation, not a detected
-  vulnerability.
+- Choose **Continue without scan** when ECR cannot scan the artifact. The
+  status shows the reason ECR gave, and the dialog explains that no package
+  finding was checked.
+- Choose **Rebuild** when the scan is unavailable. **Scan unavailable** means
+  ECR could not scan the image, for example a `FROM scratch` artifact with
+  basic scanning. **Scan expired** means ECR no longer scans the image because
+  its scan eligibility expired. Rebuild builds and scans a new image of the
+  same version.
+
+While a version shows **Scan unavailable**, the status function reads its ECR
+scan again periodically. After enhanced scanning is turned on, a scan ECR can
+run goes through the same gate as a new build: Critical or High findings, or a
+result too large to read completely, wait for review, and anything else makes
+the version `READY`. A decision an
+administrator takes in the meantime is kept. A decision covers the image and
+scan shown when its dialog opened: if a recheck or a rebuild replaces them
+before the administrator confirms, the platform refuses the decision, shows the
+new scan, and asks for a new decision. If the image was deleted from the
+repository, the version moves to **Needs attention** (`tool_image_not_found`)
+and offers **Retry**, which rebuilds the image.
 
 Acceptance does not publish the version. The findings and acceptance record
 remain visible after publication and in every environment revision that
@@ -418,6 +467,14 @@ Publishing and recommending are separate decisions:
 | -------------------- | ------------------------------------------------------------------------------------- |
 | **Publish**          | Makes one exact immutable version available for explicit environment selection.       |
 | **Make recommended** | Makes one published version the default for new selections and dependency resolution. |
+
+**Publish** asks for confirmation and shows what the stored scan found, when it
+was checked, and whether an administrator accepted it. The scan is not checked
+again at that point and a published version cannot be unpublished, so to
+decide on a current scan, choose **Rebuild and re-check** first. The version is
+built and scanned again and its acceptance is discarded: Critical or High
+findings, a scan that could only be partly read, or an image ECR cannot scan
+send it back to review, and anything else returns it to `READY`.
 
 Multiple versions of the same tool can remain published. Each architecture has
 its own recommendation: one arm64 version and one x86_64 version per tool
@@ -470,6 +527,29 @@ become the default. Both distributions remain selectable.
 
 To correct an unpublished version, use **Edit** while its status is `DRAFT` or
 `FAILED`. Published versions cannot be edited; create another version instead.
+
+### Clone a version as a new tool family
+
+A family has one recommended version per architecture, and recommending a
+version flags every environment using the family to move to it. To keep two
+major lines up to date side by side, for example the current and previous Java
+major, give each line its own family.
+
+1. Select a version in the tool family to copy.
+2. Choose **Clone as new tool**. The **New tool family** form opens with the
+   version's family details, download URL, installer, executables,
+   dependencies, apt packages, environment variables, and verification. The
+   name is set to `<name> copy`, and the family ID, exact version, expected
+   version output, and publisher checksum and evidence URL are cleared.
+3. Enter the new name, ID (optional), exact version, and download URL, and
+   review the copied definition.
+4. Choose **Create and start build**, then review, publish, and recommend the
+   version as usual.
+
+The original family is unchanged. A cloned family has its own tool ID, so it
+does not satisfy another tool's dependency on the original family, such as
+Maven's on Java, and one environment cannot select two families that provide
+the same executable.
 
 ### x86_64 tool versions
 
@@ -575,6 +655,15 @@ run:
   through AgentCore capacity providers, with a persistent EBS workspace volume
   per session, account-level controls (Savings Plans, ODCRs, data stays
   in-account) and sessions of up to 14 days.
+
+Standard and newly created managed microVM runtimes explicitly select AgentCore
+platform `V1` while [V2 qualification](https://github.com/aws-samples/sample-collaborative-ai-dlc/issues/719)
+is pending. This keeps new runtimes on V1 when AWS changes its creation default
+to V2. Existing managed environment revisions retain their runtime configuration;
+updating the Terraform-managed Standard runtime applies the V1 setting. This
+platform version is separate from the application's v2 intent execution model
+and the numeric AgentCore runtime configuration version. Instances environments
+continue to use their capacity-provider configuration.
 
 The **architecture** (`arm64` or `x86_64`) is a separate choice: it decides
 which image is built and which catalog tool builds apply, independently of
@@ -793,6 +882,10 @@ the image has been created.
 | `SUPERSEDED`      | A newer revision is now published.                               | Existing intent snapshots remain valid          |
 | `FAILED`          | Image build, scan processing, or runtime validation failed.      | Inspect evidence and **Retry** when appropriate |
 | `RETIRED`         | The environment no longer accepts changes or new assignments.    | No restore action is currently available        |
+
+With ECR enhanced scanning, `SCANNING` lasts until five minutes after Amazon
+Inspector completes the image scan, to give its findings time to reach ECR
+(see [Security review](#security-review)).
 
 The evidence view separates image-build success, security findings, and runtime
 validation. A successful image can therefore remain visible even when it is

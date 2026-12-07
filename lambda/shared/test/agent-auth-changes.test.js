@@ -13,6 +13,9 @@ import { redeemAgentBinding } from '../agent-auth-redemption.js';
 import { createOAuthStateRepository } from '../agent-oauth-state-repository.js';
 import { createOAuthCredentialCoordinator } from '../agent-oauth-contract.js';
 import { normalizeConnection, connectionAudience } from '../agent-auth-catalog.js';
+import { isMaterialAuthInventoryRow } from '../agent-auth-inventory.js';
+import { INVENTORY_SCAN_SEGMENTS } from '../agent-auth-inventory-repository.js';
+import { INVOCATION_ACCOUNTING_TTL_SECONDS } from '../invocation-accounting-ticket.js';
 import { cleanup, createAuthTable, ddb, requireDynamoDbLocal } from './helpers/auth-table.js';
 
 beforeAll(requireDynamoDbLocal);
@@ -33,11 +36,14 @@ describe('revision-safe authentication changes with DynamoDB', () => {
       status: 'RUNNING',
     };
     const second = { ...stale, pk: 'EXEC#second', executionId: 'second' };
+    // Both pages belong to the last segment; the others are empty.
     const send = vi.fn(async (command) => {
-      if (command instanceof ScanCommand)
+      if (command instanceof ScanCommand) {
+        if (command.input.Segment !== INVENTORY_SCAN_SEGMENTS - 1) return { Items: [] };
         return command.input.ExclusiveStartKey
           ? { Items: [second] }
           : { Items: [stale], LastEvaluatedKey: { pk: stale.pk, sk: stale.sk } };
+      }
       if (command instanceof GetCommand)
         return {
           Item: command.input.Key.pk === stale.pk ? { ...stale, status: 'WAITING' } : second,
@@ -47,8 +53,64 @@ describe('revision-safe authentication changes with DynamoDB', () => {
     const repository = createAgentConnectionRepository({ ddb: { send }, tableName: 'inventory' });
     const inventory = await repository.scanInventory();
     expect(inventory.map((item) => item.status)).toEqual(['WAITING', 'RUNNING']);
-    expect(send.mock.calls.filter(([command]) => command instanceof ScanCommand)).toHaveLength(2);
+    const scans = send.mock.calls
+      .map(([command]) => command)
+      .filter((command) => command instanceof ScanCommand);
+    expect(scans).toHaveLength(INVENTORY_SCAN_SEGMENTS + 1);
+    expect([...new Set(scans.map((command) => command.input.Segment))].toSorted()).toEqual(
+      Array.from({ length: INVENTORY_SCAN_SEGMENTS }, (_, segment) => segment),
+    );
+    expect(
+      scans.every(
+        (command) =>
+          command.input.TotalSegments === INVENTORY_SCAN_SEGMENTS &&
+          command.input.ProjectionExpression === '#pk, #sk, #type',
+      ),
+    ).toBe(true);
     expect(send.mock.calls.every(([command]) => command.input.ConsistentRead === true)).toBe(true);
+  });
+  it('scans only inventory row keys, never the execution events and outputs beside them', async () => {
+    const tableName = await createAuthTable();
+    const executions = Array.from({ length: 40 }, (_, index) => ({
+      pk: `EXEC#bulk${index}`,
+      sk: 'META',
+      type: 'Execution',
+      executionId: `bulk${index}`,
+      projectId: 'p1',
+      status: 'RUNNING',
+    }));
+    const records = executions.flatMap((execution) => [
+      execution,
+      ...Array.from({ length: 5 }, (_, event) => ({
+        pk: execution.pk,
+        sk: `EVENT#${String(event).padStart(4, '0')}`,
+        type: 'ExecutionEvent',
+        payload: 'x'.repeat(2000),
+      })),
+    ]);
+    for (let index = 0; index < records.length; index += 25) {
+      await ddb.send(
+        new BatchWriteCommand({
+          RequestItems: {
+            [tableName]: records.slice(index, index + 25).map((Item) => ({ PutRequest: { Item } })),
+          },
+        }),
+      );
+    }
+    const scanned = [];
+    const send = async (command) => {
+      const result = await ddb.send(command);
+      if (command instanceof ScanCommand) scanned.push(...(result.Items ?? []));
+      return result;
+    };
+    const repository = createAgentConnectionRepository({ ddb: { send }, tableName });
+    const inventory = await repository.scanInventory();
+    expect(inventory.map((row) => row.executionId).toSorted()).toEqual(
+      executions.map((row) => row.executionId).toSorted(),
+    );
+    expect(inventory.every((row) => row.status === 'RUNNING' && row.projectId === 'p1')).toBe(true);
+    expect(scanned).toHaveLength(executions.length);
+    expect(scanned.every((row) => Object.keys(row).toSorted().join() === 'pk,sk,type')).toBe(true);
   });
   it('includes each identity used by model discovery and derives auxiliary scope from its parent', () => {
     const inventory = materialAuthInventory([
@@ -84,6 +146,38 @@ describe('revision-safe authentication changes with DynamoDB', () => {
     );
     expect(impact.filter((item) => item.outcome === 'loses-access')).toHaveLength(1);
     expect(impact.find((item) => item.outcome === 'loses-access').binding.provider).toBe('kiro');
+  });
+  it('keeps a stale ACTIVE invocation as evidence but no longer counts it as material', () => {
+    const now = Date.parse('2026-10-20T12:00:00Z');
+    const invocation = (id, startedAt, state = 'ACTIVE') => ({
+      pk: `AGENTAUTH#INVOCATION#${id}`,
+      sk: 'META',
+      type: 'AgentInvocation',
+      id,
+      projectId: 'p1',
+      state,
+      ...(startedAt === null ? {} : { startedAt: new Date(startedAt).toISOString() }),
+      heartbeatAt: new Date(startedAt ?? 0).toISOString(),
+      credentialBindings: [{ provider: 'kiro', source: 'space' }],
+    });
+    const ticketTtlMs = INVOCATION_ACCOUNTING_TTL_SECONDS * 1000;
+    const rows = [
+      invocation('live', now - 60_000),
+      invocation('unknown', now - ticketTtlMs + 1),
+      invocation('stale', now - ticketTtlMs),
+      invocation('legacy', null),
+    ];
+    expect(rows.map((row) => isMaterialAuthInventoryRow(row, now))).toEqual([
+      true,
+      true,
+      false,
+      true,
+    ]);
+    expect(materialAuthInventory(rows, now).map((item) => [item.id, item.liveness])).toEqual([
+      ['legacy', 'unknown'],
+      ['live', 'live'],
+      ['unknown', 'unknown'],
+    ]);
   });
   it('inventories more than 100 executions, drafts, failed work and auxiliary invocations', async () => {
     const tableName = await createAuthTable();

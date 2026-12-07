@@ -69,8 +69,8 @@ const renderPage = () =>
     </MemoryRouter>,
   );
 
-describe('NewIntentPage — Jira media filenames', () => {
-  const issue = (id: string, body = 'List preview') => ({
+describe('NewIntentPage — tracker import', () => {
+  const issue = (id: string, body: string | null = 'List preview') => ({
     resourceId: id,
     title: id,
     body,
@@ -78,6 +78,25 @@ describe('NewIntentPage — Jira media filenames', () => {
     author: { handle: 'Author' },
     createdAt: '2026-01-01T00:00:00Z',
   });
+
+  const mockAzureBoards = () => {
+    useProjectCache.mockReturnValue({
+      project: baseProject({
+        trackers: [
+          {
+            id: 'boards',
+            provider: 'azure-boards',
+            instance: 'public',
+            externalProjectKey: 'acme/project',
+          },
+        ],
+      }),
+      loading: false,
+    });
+    listIssuePages.mockImplementation(async function* () {
+      yield { items: [issue('2', null)], done: true };
+    });
+  };
 
   beforeEach(() => {
     getTrackerIssue.mockReset();
@@ -127,12 +146,70 @@ describe('NewIntentPage — Jira media filenames', () => {
       .mockResolvedValueOnce(issue('PROJ-2', 'second.pdf'));
     renderPage();
     await userEvent.click(await screen.findByRole('button', { name: /PROJ-1/ }));
+    expect(screen.getByText('Importing issue…')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /continue to compose/i })).toBeDisabled();
     await userEvent.click(await screen.findByRole('button', { name: /PROJ-2/ }));
     await waitFor(() =>
       expect(screen.getByLabelText('Prompt')).toHaveValue('# PROJ-2\n\nsecond.pdf'),
     );
     await act(async () => resolveFirst(issue('PROJ-1', 'first.pdf')));
     expect(screen.getByLabelText('Prompt')).toHaveValue('# PROJ-2\n\nsecond.pdf');
+  });
+
+  it('clears the previous prompt while importing an Azure work item', async () => {
+    mockAzureBoards();
+    listIssuePages.mockImplementation(async function* () {
+      yield { items: [issue('2', null), issue('3', null)], done: true };
+    });
+    create.mockReset().mockResolvedValue({ id: 'i1' });
+    let resolveIssue!: (value: ReturnType<typeof issue>) => void;
+    getTrackerIssue.mockResolvedValueOnce(issue('3', 'Previous description')).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveIssue = resolve;
+      }),
+    );
+    renderPage();
+
+    const prompt = screen.getByLabelText('Prompt');
+    await userEvent.click(await screen.findByRole('button', { name: /^#3 3/ }));
+    await waitFor(() => expect(prompt).toHaveValue('# 3\n\nPrevious description'));
+
+    await userEvent.click(await screen.findByRole('button', { name: /^#2 2/ }));
+    expect(getTrackerIssue).toHaveBeenLastCalledWith('p1', 'boards', '2');
+    expect(screen.getByLabelText('Title')).toHaveValue('2');
+    expect(prompt).toHaveValue('');
+    expect(prompt).toHaveAttribute('readonly');
+    expect(screen.getByText('Importing issue…')).toBeInTheDocument();
+    const submit = screen.getByRole('button', { name: /continue to compose/i });
+    expect(submit).toBeDisabled();
+
+    const body = '**Plan**\n\n- Check component compatibility';
+    await act(async () => resolveIssue(issue('2', body)));
+    expect(prompt).toHaveValue(`# 2\n\n${body}`);
+    expect(prompt).not.toHaveAttribute('readonly');
+    expect(screen.queryByText('Importing issue…')).not.toBeInTheDocument();
+    await userEvent.click(submit);
+    expect(create).toHaveBeenCalledWith(
+      'p1',
+      expect.objectContaining({ prompt: `# 2\n\n${body}` }),
+    );
+  });
+
+  it('reports a failed Azure work item lookup and lets the user select it again', async () => {
+    mockAzureBoards();
+    getTrackerIssue
+      .mockRejectedValueOnce(new Error('Azure unavailable'))
+      .mockResolvedValueOnce(issue('2', 'Description'));
+    renderPage();
+
+    const row = await screen.findByRole('button', { name: /^#2 2/ });
+    await userEvent.click(row);
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Could not import the work item description',
+    );
+    await userEvent.click(row);
+    await waitFor(() => expect(screen.getByLabelText('Prompt')).toHaveValue('# 2\n\nDescription'));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });
 
@@ -232,6 +309,32 @@ describe('NewIntentPage — base branch selection', () => {
     await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
     const payload = create.mock.calls[0][1];
     expect(payload.baseBranches).toBeUndefined();
+    expect(payload.sparseCheckout).toBeUndefined();
+  });
+
+  it('submits per-repository directory selections', async () => {
+    const user = userEvent.setup();
+    useProjectCache.mockReturnValue({
+      project: baseProject({
+        repos: [
+          { url: 'owner/repo', role: 'primary' },
+          { url: 'owner/web', role: 'secondary' },
+        ],
+      }),
+      loading: false,
+    });
+    renderPage();
+    await user.type(await screen.findByLabelText('Prompt'), 'Update API');
+    await user.click(screen.getByText('Repository directories (optional)'));
+    await user.type(
+      screen.getByLabelText('Directories for owner/repo'),
+      'services/api\npackages/shared',
+    );
+    await user.click(screen.getByRole('button', { name: /continue to compose/i }));
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(create.mock.calls[0][1].sparseCheckout).toEqual({
+      'owner/repo': ['services/api', 'packages/shared'],
+    });
   });
 
   it('includes only the explicitly-picked repo in baseBranches on submit', async () => {

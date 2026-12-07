@@ -250,6 +250,21 @@ describe('MCP tools gateway target', () => {
       'context_invalid',
     ],
     [
+      'an engine-data execution grant',
+      () =>
+        withPayload(contextHeaders(stage, authorSession), (p) => ({
+          ...p,
+          granted: {
+            ...p.granted,
+            mode: 'execution',
+            stageId: null,
+            stageCallbackId: null,
+            orchestratorRunId: null,
+          },
+        })),
+      'context_invalid',
+    ],
+    [
       'a forged persona role',
       () =>
         withPayload(contextHeaders(stage, authorSession), (p) => ({
@@ -412,6 +427,33 @@ describe('MCP tools gateway target', () => {
       expect.objectContaining({ decision: 'deny', reason: 'tool_not_allowed_for_role' }),
     );
     expect(createProcessBridge).not.toHaveBeenCalled();
+  });
+
+  it('passes crossUnitFindings to the bridge only for a reviewer in a unit lane', async () => {
+    const reviewerSession = {
+      role: 'reviewer',
+      stageInstanceId: 'si-1',
+      stageAttempt: 0,
+      reviewerAgent: 'aidlc-reviewer-agent',
+    };
+    const submitted = async (grantScope) => {
+      const { handler, bridge } = setup();
+      bridge.submitReview = vi.fn(async (input) => ({ recorded: input }));
+      const result = await call(handler, {
+        tool: 'submit_review',
+        args: {
+          reviewer: 'aidlc-reviewer-agent',
+          verdict: 'READY',
+          findings: '**Reviewer:** aidlc-reviewer-agent',
+          crossUnitFindings: 'The billing unit owns the shared invoice schema.',
+        },
+        headers: contextHeaders(grantScope, reviewerSession),
+      });
+      expect(result.isError).toBeUndefined();
+      return bridge.submitReview.mock.calls[0][0].crossUnitFindings;
+    };
+    expect(await submitted(lane)).toBe('The billing unit owns the shared invoice schema.');
+    expect(await submitted(stage)).toBe('');
   });
 
   it('records the injected scope on denials after the context is accepted', async () => {

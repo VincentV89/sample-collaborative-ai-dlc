@@ -28,31 +28,63 @@ mock_provider "aws" {
 mock_provider "docker" {}
 
 variables {
-  aws_sdk_ua_app_id             = "Collaborative_AI-DLC-test"
-  project_name                  = "test"
-  environment                   = "prod"
-  aws_region                    = "us-east-1"
-  powertools_service_name       = "test-yjs"
-  powertools_log_level          = "INFO"
-  vpc_id                        = "vpc-0123456789abcdef0"
-  private_subnet_ids            = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"]
-  cognito_user_pool_id          = "us-east-1_test"
-  cognito_client_id             = "testclient"
-  realtime_doc_secret_param_arn = "arn:aws:ssm:us-east-1:123456789012:parameter/test"
-  documents_table_name          = "test-documents"
-  documents_table_arn           = "arn:aws:dynamodb:us-east-1:123456789012:table/test-documents"
-  snapshots_bucket_name         = "test-snapshots"
-  snapshots_bucket_arn          = "arn:aws:s3:::test-snapshots"
+  access_table_name              = "test-access"
+  access_table_arn               = "arn:aws:dynamodb:us-east-1:123456789012:table/test-access"
+  stage_permissions_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:intents"
+  space_permissions_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:projects"
+  aws_sdk_ua_app_id              = "Collaborative_AI-DLC-test"
+  project_name                   = "test"
+  environment                    = "prod"
+  aws_region                     = "us-east-1"
+  powertools_service_name        = "test-yjs"
+  powertools_log_level           = "INFO"
+  vpc_id                         = "vpc-0123456789abcdef0"
+  private_subnet_ids             = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"]
+  cognito_user_pool_id           = "us-east-1_test"
+  cognito_client_id              = "testclient"
+  realtime_doc_secret_param_arn  = "arn:aws:ssm:us-east-1:123456789012:parameter/test"
+  documents_table_name           = "test-documents"
+  documents_table_arn            = "arn:aws:dynamodb:us-east-1:123456789012:table/test-documents"
+  snapshots_bucket_name          = "test-snapshots"
+  snapshots_bucket_arn           = "arn:aws:s3:::test-snapshots"
 }
 
 run "standalone_defaults" {
   command = plan
+  override_resource {
+    target          = aws_cloudwatch_log_group.yjs_server
+    override_during = plan
+    values          = { arn = "arn:aws:logs:us-east-1:123456789012:log-group:test-yjs" }
+  }
+  assert {
+    condition = contains(jsondecode(aws_ecs_task_definition.yjs_server.container_definitions)[0].environment, {
+      name  = "ACCESS_TABLE"
+      value = var.access_table_name
+      }) && anytrue([
+      for statement in jsondecode(aws_iam_role_policy.ecs_task.policy).Statement :
+      statement.Action == ["dynamodb:GetItem"] && statement.Resource == var.access_table_arn
+    ])
+    error_message = "Yjs must read canonical membership directly with GetItem-only access."
+  }
+  assert {
+    condition = contains(jsondecode(aws_ecs_task_definition.yjs_server.container_definitions)[0].environment, {
+      name  = "SPACE_PERMISSIONS_FUNCTION"
+      value = var.space_permissions_function_arn
+      }) && anytrue([
+      for statement in jsondecode(aws_iam_role_policy.ecs_task.policy).Statement :
+      statement.Action == ["lambda:InvokeFunction"] && statement.Resource == var.space_permissions_function_arn
+    ])
+    error_message = "Yjs must call the current permission checker with narrowly scoped invocation rights."
+  }
   assert {
     condition = contains(jsondecode(aws_ecs_task_definition.yjs_server.container_definitions)[0].environment, {
       name  = "AWS_SDK_UA_APP_ID"
       value = var.aws_sdk_ua_app_id
+      }) && contains(jsondecode(aws_ecs_task_definition.yjs_server.container_definitions)[0].environment, {
+      name  = "POWERTOOLS_SDK_UA_APP_ID_DISABLED"
+      value = "true"
     })
-    error_message = "The Yjs container must receive the release application ID for AWS SDK requests."
+    error_message = "The Yjs container must receive the release application ID and opt out of Powertools rewriting it."
   }
   module {
     source = "./modules/realtime/yjs-server"
@@ -270,6 +302,70 @@ run "builds_image_by_default" {
     condition     = jsondecode(aws_ecs_task_definition.yjs_server.container_definitions)[0].image == "example.test/yjs:test"
     error_message = "Without image_tag the task must run the image built here."
   }
+}
+
+run "os_packages_epoch_rebuilds_image" {
+  command = plan
+  module { source = "./modules/realtime/yjs-server" }
+  override_module {
+    target  = module.yjs_docker_build
+    outputs = { image_uri = "example.test/yjs:test" }
+  }
+  variables {
+    os_packages_epoch = "2026-W48"
+    docker_build_args = { HTTP_PROXY = "http://proxy.example.com:8080" }
+  }
+  assert {
+    # The task definition runs the image by tag, so only a new tag rolls out the rebuilt image.
+    condition     = output.yjs_image_tag != run.builds_image_by_default.yjs_image_tag && output.yjs_image_tag == substr(local.yjs_build_sha, 0, 16)
+    error_message = "A new OS package epoch must give the image a new tag and rebuild trigger."
+  }
+  assert {
+    condition     = local.yjs_build_sha != local.yjs_files_sha
+    error_message = "The rebuild trigger must change with the OS package epoch."
+  }
+  assert {
+    condition     = nonsensitive(local.yjs_build_args) == tomap({ HTTP_PROXY = "http://proxy.example.com:8080", OS_PACKAGES_EPOCH = "2026-W48" })
+    error_message = "The build must receive the epoch as OS_PACKAGES_EPOCH next to the configured build arguments."
+  }
+}
+
+run "same_os_packages_epoch_keeps_image" {
+  command = plan
+  module { source = "./modules/realtime/yjs-server" }
+  override_module {
+    target  = module.yjs_docker_build
+    outputs = { image_uri = "example.test/yjs:test" }
+  }
+  variables { os_packages_epoch = "2026-W48" }
+  assert {
+    condition     = output.yjs_image_tag == run.os_packages_epoch_rebuilds_image.yjs_image_tag
+    error_message = "The same epoch and sources must keep the image tag, so a second deploy does not rebuild."
+  }
+}
+
+run "empty_os_packages_epoch_keeps_source_hash" {
+  command = plan
+  module { source = "./modules/realtime/yjs-server" }
+  override_module {
+    target  = module.yjs_docker_build
+    outputs = { image_uri = "example.test/yjs:test" }
+  }
+  assert {
+    condition     = local.yjs_build_sha == local.yjs_files_sha && output.yjs_image_tag == substr(local.yjs_files_sha, 0, 16)
+    error_message = "Without an epoch the tag and trigger must stay the source hash, so existing deployments do not rebuild."
+  }
+  assert {
+    condition     = !contains(keys(nonsensitive(local.yjs_build_args)), "OS_PACKAGES_EPOCH")
+    error_message = "Without an epoch the build arguments must stay unchanged."
+  }
+}
+
+run "rejects_an_invalid_os_packages_epoch" {
+  command = plan
+  module { source = "./modules/realtime/yjs-server" }
+  variables { os_packages_epoch = "2026 W48; rm -rf /" }
+  expect_failures = [var.os_packages_epoch]
 }
 
 run "deploys_prebuilt_image_by_digest" {

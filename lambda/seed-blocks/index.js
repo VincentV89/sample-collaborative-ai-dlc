@@ -77,7 +77,7 @@
 //     --payload '{"importRelease":true,"custom":{"repository":"gitlab:acme/platform/aidlc-fork","sha":"<40-hex-sha>","baseProfile":"v2.9.0"},"dryRun":true}' \
 //     --cli-binary-format raw-in-base64-out /tmp/out.json
 //
-// Three modes:
+// Four modes:
 //   - Default (insert-only): a conditional write skips any block that already
 //     exists, so re-running only inserts blocks added since the last run. Safe,
 //     but it CANNOT update an existing baseline block.
@@ -94,6 +94,8 @@
 //     before touching DynamoDB. An official commit is resolved only from the
 //     compatibility profile allowlist and a fork only from an exact SHA, so this
 //     mode rejects {"ref":...} and cannot be combined with reseed.
+//   - prepareRelease: publishes and registers one allowlisted official profile. Records start hidden and structurally-valid/importable;
+//     this action never approves releases or changes channel pointers.
 
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { Logger } from '@aws-lambda-powertools/logger';
@@ -105,20 +107,55 @@ import {
 } from '@aws-sdk/lib-dynamodb';
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import { SYSTEM_TENANT } from '../shared/tenant.js';
-import { fetchCoreFiles } from '../shared/repo-fetch.js';
+import {
+  MAX_REPO_FILES,
+  MAX_REPO_RETAINED_BYTES,
+  fetchCoreFiles,
+  fetchRepoFiles,
+} from '../shared/repo-fetch.js';
+import { MAX_DISTRIBUTION_BYTES, MAX_DISTRIBUTION_FILES } from '../shared/distribution-archive.js';
+import {
+  NATIVE_DISTRIBUTION_HARNESSES,
+  describeReleaseDistributions,
+  planReleaseDistributions,
+  publishReleaseDistributions,
+} from '../shared/release-distributions.js';
 import { resolveAidlcRepoRef } from '../shared/aidlc-ref.js';
 import { buildFromFiles } from '../shared/block-mappers.js';
-import { customProfile, profileFor } from '../shared/aidlc-compatibility-profiles.js';
+import {
+  DEFAULT_STAGE_PERMISSIONS,
+  generateStagePolicies,
+  validateStagePolicies,
+  assertWorkflowItemSize,
+} from '../shared/stage-responsibilities.js';
+import {
+  AIDLC_COMPATIBILITY_PROFILES,
+  customProfile,
+  profileFor,
+} from '../shared/aidlc-compatibility-profiles.js';
+import { normalizeAidlcFrontmatter } from '../shared/aidlc-compatibility.js';
+import { parseFrontmatterStrict } from '../shared/frontmatter.js';
+import {
+  getRelease,
+  isAccessDenied,
+  isReleaseRegistryError,
+  registerRelease,
+  upgradeReleaseClosure,
+} from '../shared/release-registry.js';
 import { parseRepositorySlug } from '../shared/aidlc-custom-source.js';
 import {
   AIDLC_RELEASE_IMPORTER_REVISION,
   buildReleaseBundle,
   publishReleaseBundle,
+  readReleaseManifest,
   releaseKeyArgs,
   releaseManifestKey,
+  verifyPublishedRelease,
 } from '../shared/aidlc-release.js';
+import { inspectReleaseClosure } from '../shared/release-resolver.js';
 import {
   buildMethodologyCatalog,
+  isNotFound,
   methodologyCatalogKey,
   writeMethodologyCatalog,
 } from '../shared/methodology-catalog.js';
@@ -150,6 +187,49 @@ const artifactsBucket = () => process.env.ARTIFACTS_BUCKET;
 const defaultRef = () => process.env.AIDLC_REPO_REF;
 
 const isConditionalCheckFailed = (err) => err?.name === 'ConditionalCheckFailedException';
+
+// The baseline seed maps blocks with the legacy frontmatter parser, which
+// reads invalid YAML as empty frontmatter. Some releases only parse after the
+// dialect normalization the release importer applies (2.11.3's
+// requirements-analysis `outputs` carries an unquoted ": "), so the seed applies
+// it first. A ref with no compatibility profile (a release tag pinned under a
+// different commit, or a commit between releases) is read in the newest
+// profile's dialect; each normalization matches only the upstream text it
+// repairs, so a dialect that does not need it leaves the file as it is.
+const versionParts = (profile) => String(profile.upstreamVersion).split('.').map(Number);
+const compareVersions = (left, right) => {
+  const [a, b] = [versionParts(left), versionParts(right)];
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const delta = (a[i] ?? 0) - (b[i] ?? 0);
+    if (delta !== 0) return delta;
+  }
+  return 0;
+};
+const seedProfileFor = (ref) =>
+  profileFor(ref) ?? Object.values(AIDLC_COMPATIBILITY_PROFILES).toSorted(compareVersions).at(-1);
+
+const SEED_STAGES_DIR = 'core/aidlc-common/stages/';
+
+const normalizeSeedFiles = (ref, files) => {
+  const profile = seedProfileFor(ref);
+  const normalized = new Map();
+  for (const [path, content] of files) {
+    normalized.set(
+      path,
+      path.endsWith('.md')
+        ? normalizeAidlcFrontmatter({ profile, path, content }).content
+        : content,
+    );
+  }
+  // A stage whose frontmatter still does not parse would map to a block with no
+  // id and fail later without naming the file. Fail here and name it.
+  for (const [path, content] of normalized) {
+    if (path.startsWith(SEED_STAGES_DIR) && path.endsWith('.md')) {
+      parseFrontmatterStrict(content, { path });
+    }
+  }
+  return normalized;
+};
 
 // A `gitlab:` custom source is read from AIDLC_GITLAB_URL (default gitlab.com)
 // with the read token in the Secrets Manager secret AIDLC_GITLAB_TOKEN_SECRET_ARN,
@@ -241,6 +321,9 @@ const buildItems = (block, bodyRef, scriptRef, now, sourceRef) => {
     createdAt: now,
     updatedAt: now,
     ...attrs,
+    ...(type === 'STAGE'
+      ? { permissions: attrs.permissions ?? DEFAULT_STAGE_PERMISSIONS[id] ?? null }
+      : {}),
   };
   return {
     latest: { ...base, sk: LATEST, GSI1PK: catalogGsi1Pk(SYSTEM_TENANT, type), GSI1SK: name },
@@ -303,7 +386,16 @@ const buildWorkflowItems = (wf, now, sourceRef) => {
     phasePath: p.phasePath ?? null,
     order: typeof p.order === 'number' ? p.order : 0,
     scopeMembership: p.scopeMembership ?? {},
+    permissions: p.permissions ?? DEFAULT_STAGE_PERMISSIONS[p.stageId] ?? null,
   }));
+  // Responsibilities are platform defaults for the seeded SYSTEM workflow.
+  // The upstream catalog and signed release imports keep their original bytes.
+  const mappingsAdded = (wf.placements ?? []).some(
+    (placement) => !placement.permissions && DEFAULT_STAGE_PERMISSIONS[placement.stageId],
+  );
+  meta.cedarPolicies =
+    wf.cedarPolicies && !mappingsAdded ? wf.cedarPolicies : generateStagePolicies(placements);
+  validateStagePolicies(meta.cedarPolicies);
   const ruleRefs = (wf.ruleRefs ?? []).map((rr) => ({
     pk,
     sk: ruleRefSk(rr.layer, rr.ruleId),
@@ -321,6 +413,7 @@ const buildWorkflowItems = (wf, now, sourceRef) => {
   }));
   const liveItems = [meta, ...phases, ...placements, ...ruleRefs, ...scopeRefs];
   const snapshots = liveItems.map((item) => workflowSnapshotItem(item, 1));
+  for (const item of [...liveItems, ...snapshots]) assertWorkflowItemSize(item);
   return {
     meta,
     children: [...phases, ...placements, ...ruleRefs, ...scopeRefs, ...snapshots],
@@ -376,16 +469,8 @@ const putObject = (key, body, contentType) =>
     }),
   );
 
-// Stages one release commit into immutable release storage. This path
-// deliberately shares nothing with the SYSTEM seed below: no DynamoDB access,
-// no SYSTEM partition clear, and no aidlc-runtime/ or aidlc-catalogs/ writes,
-// so an import can never change what a running intent resolves to.
-//
-// Two mutually exclusive sources: an allowlisted official `profile` id, or a
-// `custom` fork pinned to an exact SHA. A custom import lands on its own
-// `custom/<owner>/<name>/` (or `custom/gitlab/<path>/`) prefix and is recorded T0 and import-only; only an
-// admin promotion through the fidelity guard makes it runnable.
-const importRelease = async ({ event, dryRun, reseed }) => {
+// The request options importRelease refuses whatever release it names.
+const assertImportOptions = ({ event, reseed }) => {
   if (reseed) {
     throw new Error('seed-blocks: importRelease cannot be combined with reseed');
   }
@@ -407,37 +492,85 @@ const importRelease = async ({ event, dryRun, reseed }) => {
       `seed-blocks: importRelease publishes importer revision ${AIDLC_RELEASE_IMPORTER_REVISION}, not ${String(event.importerRevision)}`,
     );
   }
-  const requested = event?.profile;
-  const requestedCustom = event?.custom ?? null;
-  if (requested != null && requestedCustom != null) {
+  if (event?.profile != null && event?.custom != null) {
     throw new Error('seed-blocks: importRelease takes either "profile" or "custom", not both');
   }
-
-  let profile = null;
-  let source = null;
-  if (requestedCustom != null) {
-    if (typeof requestedCustom !== 'object' || Array.isArray(requestedCustom)) {
-      throw new Error(
-        'seed-blocks: importRelease "custom" must be an object { repository, sha, baseProfile }',
-      );
-    }
-    profile = customProfile({
-      repository: requestedCustom.repository,
-      sha: requestedCustom.sha,
-      baseProfileId: requestedCustom.baseProfile,
-    });
-    source = await customFetchSource(profile.sourceRepository);
-  } else {
+};
+// The release an importRelease request names, validated: an allowlisted
+// official `profile` id, or a `custom` fork pinned to an exact SHA together with
+// the credentials its source needs (`source` is null for an official profile).
+const resolveImportRequest = async ({ event, reseed }) => {
+  assertImportOptions({ event, reseed });
+  const requested = event?.profile;
+  const requestedCustom = event?.custom ?? null;
+  if (requestedCustom == null) {
     // Profile id only (never a raw SHA) so the invoke payload is self-describing.
-    profile = typeof requested === 'string' ? profileFor(requested) : null;
+    const profile = typeof requested === 'string' ? profileFor(requested) : null;
     if (!profile || profile.id !== requested) {
       throw new Error(`seed-blocks: unknown AI-DLC release profile "${String(requested)}"`);
     }
+    return { profile, source: null };
   }
-
-  const files = source
-    ? await fetchCoreFiles(profile.upstreamRef, source)
-    : await fetchCoreFiles(profile.upstreamRef);
+  if (typeof requestedCustom !== 'object' || Array.isArray(requestedCustom)) {
+    throw new Error(
+      'seed-blocks: importRelease "custom" must be an object { repository, sha, baseProfile }',
+    );
+  }
+  const profile = customProfile({
+    repository: requestedCustom.repository,
+    sha: requestedCustom.sha,
+    baseProfileId: requestedCustom.baseProfile,
+  });
+  return { profile, source: await customFetchSource(profile.sourceRepository) };
+};
+// A custom fork's `core/` files and the native harness distributions
+// (`dist/<harness>/`) it may ship for the native export, which cannot fetch them
+// from the official repository at the fork's commit. Both come from one archive
+// download (a second download of the same commit can hit the source's rate
+// limit).
+const fetchCustomReleaseFiles = async ({ profile, source }) => {
+  const fetched = await fetchRepoFiles(profile.upstreamRef, {
+    ...source,
+    prefixes: ['core/', ...NATIVE_DISTRIBUTION_HARNESSES.map((harness) => `dist/${harness}/`)],
+    maxFiles: MAX_REPO_FILES + NATIVE_DISTRIBUTION_HARNESSES.length * MAX_DISTRIBUTION_FILES,
+    maxRetainedBytes:
+      MAX_REPO_RETAINED_BYTES + NATIVE_DISTRIBUTION_HARNESSES.length * MAX_DISTRIBUTION_BYTES,
+  });
+  const files = new Map();
+  const distributionFiles = new Map();
+  for (const [path, body] of fetched) {
+    // The fetch returns only the requested prefixes: core/ or dist/<harness>/.
+    if (path.startsWith('core/')) files.set(path, body.toString('utf8'));
+    else distributionFiles.set(path, body);
+  }
+  if (files.size === 0) {
+    throw new Error(
+      `seed-blocks: ${profile.sourceRepository} has no core/ files at ${profile.upstreamRef}`,
+    );
+  }
+  return { files, distributionFiles };
+};
+// Stages one release commit into immutable release storage. This path
+// deliberately shares nothing with the SYSTEM seed below: no DynamoDB access,
+// no SYSTEM partition clear, and no aidlc-runtime/ or aidlc-catalogs/ writes,
+// so an import can never change what a running intent resolves to.
+//
+// Two mutually exclusive sources: an allowlisted official `profile` id, or a
+// `custom` fork pinned to an exact SHA. A custom import lands on its own
+// `custom/<owner>/<name>/` (or `custom/gitlab/<path>/`) prefix and is recorded T0 and import-only; only an
+// admin promotion through the fidelity guard makes it runnable.
+//
+// A fork's native distributions are stored beside the closure after it is
+// published. They are not part of the closure, so its digest and compatibility
+// record are unchanged, and they are optional: one that cannot be stored is
+// reported as unavailable, decided before anything is written, and never fails
+// the import.
+const importRelease = async ({ event, dryRun, reseed }) => {
+  const { profile, source } = await resolveImportRequest({ event, reseed });
+  const { files, distributionFiles } = source
+    ? await fetchCustomReleaseFiles({ profile, source })
+    : { files: await fetchCoreFiles(profile.upstreamRef), distributionFiles: new Map() };
+  const distributionPlan = planReleaseDistributions(distributionFiles);
   const bundle = buildReleaseBundle({ profile, files });
   const { manifest, objects } = bundle;
   const summary = {
@@ -458,21 +591,214 @@ const importRelease = async ({ event, dryRun, reseed }) => {
     runtimeFileCount: manifest.runtimeFiles.length,
     compatibility: manifest.compatibility,
   };
-
-  if (dryRun) {
-    logger.info('seed-blocks importRelease dry-run', summary);
-    return { ...summary, status: 'dry-run' };
+  if (distributionPlan.unavailable.length > 0) {
+    logger.warn('seed-blocks importRelease leaves out distributions it cannot store', {
+      releaseId: manifest.releaseId,
+      unavailable: distributionPlan.unavailable,
+    });
   }
-
+  if (dryRun) {
+    const result = {
+      ...summary,
+      status: 'dry-run',
+      distributions: describeReleaseDistributions(distributionPlan),
+    };
+    logger.info('seed-blocks importRelease dry-run', result);
+    return result;
+  }
   const published = await publishReleaseBundle({ s3, bucket: artifactsBucket(), bundle });
-  logger.info('seed-blocks importRelease result', { ...summary, status: published.status });
-  return { ...summary, status: published.status };
+  const stored = await publishReleaseDistributions({
+    s3,
+    bucket: artifactsBucket(),
+    keyArgs: releaseKeyArgs(manifest),
+    distributions: distributionPlan.usable,
+  });
+  const result = {
+    ...summary,
+    status: published.status,
+    distributions: [...stored, ...distributionPlan.unavailable].toSorted((a, b) =>
+      a.harness.localeCompare(b.harness),
+    ),
+  };
+  logger.info('seed-blocks importRelease result', result);
+  return result;
+};
+// The current importer's closure for an official profile, when a previous
+// deployment already published it. It is read and verified from object storage
+// rather than rebuilt, so a redeploy does not depend on the upstream archive. A
+// missing manifest returns null and the release is built; a manifest whose
+// catalog no longer verifies throws instead of being trusted.
+const alreadyPublished = async (event) => {
+  if (
+    event.importerRevision != null &&
+    event.importerRevision !== AIDLC_RELEASE_IMPORTER_REVISION
+  ) {
+    return null;
+  }
+  const profile = typeof event.profile === 'string' ? profileFor(event.profile) : null;
+  if (!profile || profile.id !== event.profile) return null;
+  // This role holds no s3:ListBucket, so S3 answers a GET for an absent key
+  // with 403 AccessDenied instead of 404: either way the manifest is not there
+  // and the release is built. The build itself still fails on a real denial.
+  let manifest;
+  try {
+    manifest = await readReleaseManifest({
+      s3,
+      bucket: artifactsBucket(),
+      sha: profile.upstreamRef,
+      importerRevision: AIDLC_RELEASE_IMPORTER_REVISION,
+    });
+  } catch (error) {
+    if (!isAccessDenied(error)) throw error;
+    return null;
+  }
+  if (!manifest) return null;
+  // A missing catalog is rebuilt like any other missing object; a catalog
+  // holding other bytes still fails the deployment.
+  try {
+    await inspectReleaseClosure({
+      s3,
+      bucket: artifactsBucket(),
+      cache: null,
+      methodologyRelease: {
+        releaseId: manifest.releaseId,
+        sourceSha: manifest.sourceSha,
+        importerRevision: manifest.importerRevision,
+        closureDigest: manifest.closureDigest,
+      },
+    });
+  } catch (error) {
+    if (!isAccessDenied(error) && !isNotFound(error?.cause)) throw error;
+    logger.warn('published release catalog is missing; building it again', {
+      profile: profile.id,
+    });
+    return null;
+  }
+  // Every object the manifest names must still hold its recorded bytes. A
+  // missing one is restored by building the release again; an object holding
+  // other bytes cannot be overwritten, so that build fails the deployment.
+  // Without s3:ListBucket a missing object reads as AccessDenied, which is also
+  // a rebuild: publication's own writes and read-back then expose a real denial.
+  try {
+    await verifyPublishedRelease({ s3, bucket: artifactsBucket(), manifest });
+  } catch (error) {
+    if (error?.code !== 'release_verification_failed' && !isAccessDenied(error)) throw error;
+    logger.warn('published release failed verification; building it again', {
+      profile: profile.id,
+      keys: error.keys,
+    });
+    return null;
+  }
+  return {
+    mode: 'importRelease',
+    dryRun: false,
+    profile: profile.id,
+    custom: manifest.custom === true,
+    sourceRepository: manifest.sourceRepository,
+    trustTier: manifest.trustTier,
+    releaseId: manifest.releaseId,
+    sourceSha: manifest.sourceSha,
+    importerRevision: manifest.importerRevision,
+    mapperFingerprint: manifest.mapperFingerprint ?? null,
+    manifestKey: releaseManifestKey(releaseKeyArgs(manifest)),
+    catalogKey: manifest.catalog.key,
+    closureDigest: manifest.closureDigest,
+    objectCount: (manifest.objects ?? []).length,
+    runtimeFileCount: (manifest.runtimeFiles ?? []).length,
+    compatibility: manifest.compatibility,
+    status: 'already-published',
+  };
+};
+
+// An upgrade the registry refuses on purpose leaves the record on its older
+// closure and is reported; anything else is a broken publication and fails.
+const UPGRADE_REFUSALS = new Set([
+  'release_channel_pinned',
+  'release_revision_conflict',
+  'release_not_selectable',
+  'release_capability_unhandled',
+]);
+
+// Deployment invokes this once per official profile. Importing stays separate
+// from approval: an existing record keeps its admin state, and an older
+// closure is moved to the one just published by the same guarded upgrade an
+// admin uses, so only new intents pin it.
+const prepareRelease = async ({ event, dryRun }) => {
+  if (
+    event.reseed === true ||
+    event.importRelease === true ||
+    event.ref != null ||
+    event.custom != null
+  ) {
+    throw new Error(
+      'seed-blocks: prepareRelease cannot be combined with reseed, importRelease, ref or custom',
+    );
+  }
+  const published =
+    (dryRun ? null : await alreadyPublished(event)) ??
+    (await importRelease({ event, dryRun, reseed: false }));
+  if (dryRun) return { ...published, mode: 'prepareRelease', registration: 'not-attempted' };
+  const existing = await getRelease({
+    ddb,
+    tableName: blocksTable(),
+    releaseId: published.releaseId,
+  });
+  if (existing) {
+    if (
+      existing.sourceSha !== published.sourceSha ||
+      existing.profileId !== published.profile ||
+      existing.importerRevision > published.importerRevision ||
+      (existing.importerRevision === published.importerRevision &&
+        existing.closureDigest !== published.closureDigest)
+    ) {
+      throw new Error('seed-blocks: registered release is inconsistent with the deployed importer');
+    }
+    if (existing.importerRevision === published.importerRevision || existing.custom === true) {
+      return { ...published, mode: 'prepareRelease', registration: 'already-registered' };
+    }
+    try {
+      await upgradeReleaseClosure({
+        ddb,
+        tableName: blocksTable(),
+        s3,
+        bucket: artifactsBucket(),
+        releaseId: published.releaseId,
+        expectedRevision: existing.revision,
+        importerRevision: published.importerRevision,
+        actor: 'deployment',
+      });
+    } catch (error) {
+      if (!isReleaseRegistryError(error) || !UPGRADE_REFUSALS.has(error.code)) throw error;
+      logger.warn('registered release kept on its older closure', {
+        releaseId: published.releaseId,
+        importerRevision: existing.importerRevision,
+        code: error.code,
+      });
+      return {
+        ...published,
+        mode: 'prepareRelease',
+        registration: 'upgrade-refused',
+        upgradeRefusal: error.code,
+        registeredImporterRevision: existing.importerRevision,
+      };
+    }
+    return { ...published, mode: 'prepareRelease', registration: 'upgraded' };
+  }
+  const registration = await registerRelease({
+    ddb,
+    tableName: blocksTable(),
+    s3,
+    bucket: artifactsBucket(),
+    profileId: published.profile,
+  });
+  return { ...published, mode: 'prepareRelease', registration: registration.status };
 };
 
 export const handler = async (event, context) => {
   if (context) logger.addContext(context);
   const dryRun = event?.dryRun === true;
   const reseed = event?.reseed === true;
+  if (event?.prepareRelease === true) return prepareRelease({ event, dryRun });
   if (event?.importRelease === true) {
     return importRelease({ event, dryRun, reseed });
   }
@@ -487,8 +813,9 @@ export const handler = async (event, context) => {
 
   // Fetch + parse the pinned repo. Hard-fails (no fallback) — a partial or
   // stale seed is worse than a clear failure the operator retries.
-  const files = await fetchCoreFiles(ref);
+  const files = normalizeSeedFiles(ref, await fetchCoreFiles(ref));
   const { blocks, workflow, sensorScripts, runtimeFiles } = buildFromFiles(files);
+  const workflowItems = buildWorkflowItems(workflow, now, ref);
   const methodologyCatalog = buildMethodologyCatalog({
     ref,
     blocks,
@@ -552,13 +879,13 @@ export const handler = async (event, context) => {
     }
   }
 
-  // The default workflow: the "from default" fork source. Guard on the META
-  // item; only when it is newly created do we write the children.
+  // The default workflow is usable directly, including its responsibilities.
+  // Guard on META; only a new seed (or the normal deployment reseed) writes it.
   const wf = workflow;
   if (dryRun) {
     seeded.push(`WORKFLOW#${wf.id}`);
   } else {
-    const { meta, children } = buildWorkflowItems(wf, now, ref);
+    const { meta, children } = workflowItems;
     try {
       await ddb.send(
         new PutCommand({

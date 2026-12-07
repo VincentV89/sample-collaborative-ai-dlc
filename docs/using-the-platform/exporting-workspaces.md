@@ -6,19 +6,18 @@ Use this when you want to inspect or continue the work outside Collaborative AID
 
 ## Export an intent
 
-The export control appears beside **Discuss** in the intent header after the workflow has started.
+On either **Workspace** or **Execution**, open the **Intent actions** menu (⋯) in the intent header. **Download workspace** is available after the workflow has started.
 
-1. Select the small arrow on the left side of the export control.
-2. Choose a harness:
+1. Choose **Download workspace** from the menu.
+2. In the confirmation dialog, choose an **Agent tool for the workspace**:
    - Claude
    - Codex
    - Kiro CLI
    - Kiro IDE
    - OpenCode
-3. Select the download button beside the arrow.
-4. Review the handoff warning, then choose **Download workspace**.
+3. Review the handoff warning, then choose **Download workspace**.
 
-Choosing a harness only changes the export format. The ZIP is not prepared or downloaded until you select the download button and confirm.
+Choosing an agent tool only changes the export format. The ZIP is not prepared or downloaded until you confirm.
 
 The selected harness determines the configuration files, launch command, and AI-DLC continuation command included in the setup instructions. If you do not select another harness, the export uses the CLI configured for the intent.
 
@@ -48,6 +47,15 @@ The archive contains the selected native AI-DLC distribution and a projection of
 
 The export keeps the AI-DLC methodology revision pinned by the intent so the local workspace uses the same methodology definition as the collaborative run. It registers the intent's selected projection as a native AI-DLC scope, preserving a customized workflow instead of reverting to a standard feature scope.
 
+### Where the native distribution comes from
+
+The harness files come from the official AI-DLC repository at the pinned commit:
+
+- **Releases up to 2.7** commit them at `dist/<harness>/`, and the export reads them from there.
+- **Releases from 2.8.2** ship them only in the release's `aidlc-runtime-<version>.tar.gz` asset, under `runtime/<harness>/`. The export downloads the asset from the release its [compatibility profile](../concepts/aidlc-release-compatibility.md#profile-identity-and-trust) names. It uses the asset only when the release's `version.json` says it was built from the pinned commit and the asset matches its entry in the release's `checksums.txt`.
+
+Either way, the first export of a commit and harness stores the distribution in the deployment's artifacts bucket, and later exports reuse it. A temporary GitHub failure can be retried; a commit with no distribution, or a release that fails these checks, cannot be exported.
+
 ## What the ZIP does not contain
 
 Source repositories and source-control credentials are not bundled in the archive. The setup dialog provides commands to clone or update each repository on its declared intent branch using your own Git credentials.
@@ -75,12 +83,25 @@ The download URL is short-lived and expires after 15 minutes. Create another exp
 
 Read any warnings shown after the download. They can identify a legacy intent that did not pin its methodology revision or an older AI-DLC runtime that needs an explicit construction-unit continuation instruction.
 
+### Intents on a custom fork release
+
+An intent pinned to a [custom fork release](../concepts/aidlc-release-compatibility.md) runs the fork's methodology. The official AI-DLC repository has no native distribution at the fork's commit, so the export uses the fork's own:
+
+- **The fork ships the harness.** If the fork carries a native distribution for the selected harness at `dist/<harness>/` (for example `dist/kiro-ide/`), the export uses it. The import stores it beside the release, so the export needs no access to the fork's repository. The workspace then matches the intent as configured: the fork's stages, agents, knowledge, rules and sensors.
+- **The fork doesn't ship it.** The export uses the official distribution of the release the fork is based on, the base profile it was registered with, and the download says so in a warning. Anything the fork adds or changes is not in the workspace. A stage only the fork defines is left out and named in a warning. If that stage already has recorded work, the export is refused, because the official distribution cannot resume it.
+
+A release imported before distributions were captured, or whose distribution for the harness was too large to store, behaves as if the fork shipped none. Importing the same commit again stores its distributions without changing the release.
+
 An export may be unavailable when:
 
 - The intent is still a draft or has not started.
 - A running intent has no completed checkpoint yet.
-- The workflow used incompatible edited methodology blocks.
+- The workflow used edited methodology blocks: library stages, agents, sensors, rules or knowledge. A library block that keeps the content of the block it replaces in the intent's pinned AI-DLC release (same type and id, and only its name or display name changed) is not edited: the export uses the release's block and a warning lists the release names it kept. On an intent not pinned to a release, every library block of those types counts as edited.
 - The execution contains stages from different AI-DLC methodology revisions.
+- The pinned AI-DLC commit has no native distribution for the selected harness, or its release runtime fails the checks in [Where the native distribution comes from](#where-the-native-distribution-comes-from).
+- The intent runs a custom fork release that ships no distribution for the selected harness, and its base AI-DLC release cannot be determined or a stage only the fork defines already has recorded work.
 - The intent changed while a parked-state export was being prepared. Retry to export a consistent snapshot.
+
+When an export is refused, the intent page shows the reason. For edited methodology blocks it names them. To get a downloadable workspace, start a new intent on a workflow without edited blocks, or ship the changes as a [custom fork release](../concepts/aidlc-release-compatibility.md) of the AI-DLC repository. Refusals also carry a stable `code` in the API response, for example `export_edited_blocks` (with `incompatibleBlocks`), `export_checkpoint_unavailable`, `export_mixed_aidlc_refs`, `export_custom_release_base_unknown` or `export_snapshot_incompatible` (with `detail`).
 
 Exporting does not stop, cancel, or otherwise modify the collaborative intent.

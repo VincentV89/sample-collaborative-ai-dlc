@@ -39,7 +39,17 @@ const writeJson = (path, value) => writeFileSync(path, `${JSON.stringify(value, 
 const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const componentManifests = (dir = root) => {
-  const ignored = new Set(['.git', '.terraform', 'builds', 'dist', 'node_modules', 'site']);
+  const ignored = new Set([
+    '.git',
+    '.opencode',
+    '.playwright-mcp',
+    '.terraform',
+    '.worktrees',
+    'builds',
+    'dist',
+    'node_modules',
+    'site',
+  ]);
   const manifests = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (ignored.has(entry.name)) continue;
@@ -80,7 +90,7 @@ const validate = (expectedVersion, flags) => {
   const changelog = readFileSync(join(root, 'CHANGELOG.md'), 'utf8');
   const match = changelog.match(changelogHeading(version));
   if (!match) errors.push(`CHANGELOG.md needs "## [${version}] - TBD" or an ISO release date`);
-  if (match?.[1] !== 'TBD') {
+  if (match && match[1] !== 'TBD') {
     const date = new Date(`${match[1]}T00:00:00Z`);
     if (Number.isNaN(date.valueOf()) || date.toISOString().slice(0, 10) !== match[1]) {
       errors.push(`CHANGELOG.md release ${version} has an invalid date: ${match[1]}`);

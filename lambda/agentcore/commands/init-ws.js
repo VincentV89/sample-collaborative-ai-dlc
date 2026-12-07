@@ -9,11 +9,11 @@
 // effect is injected for testing.
 
 import { Logger } from '@aws-lambda-powertools/logger';
-import gremlin from 'gremlin';
-import { closeGraphSource } from '../mcp/graph-writer.js';
+import { closeEngineGraph, engineGraphOpener } from '../engine-graph.js';
 import {
   pushBranch as defaultPushBranch,
   remoteBranchExists as defaultRemoteBranchExists,
+  remoteHasBranches as defaultRemoteHasBranches,
   seedInitialCommit as defaultSeedInitialCommit,
 } from '../git-engine.js';
 import { resolveGitCommitter as defaultResolveGitCommitter } from '../git-auth.js';
@@ -22,15 +22,14 @@ import { materializeAttachments } from '../attachments.js';
 
 const logger = new Logger({ persistentKeys: { component: 'agentcore', module: 'init-ws' } });
 
-const { cardinality } = gremlin.process;
-
 // The repo's provider default branch (populated even for an empty repo). Used
 // to root an empty repo on the right base. null on any provider error.
-const providerDefaultBranch = async ({ projectId, repo, gitProvider }) => {
+const providerDefaultBranch = async ({ projectId, executionId, repo, gitProvider }) => {
   try {
     return (
       (await invokeSourceControlOperation({
         projectId,
+        executionId,
         provider: gitProvider,
         repo,
         operation: 'default-branch',
@@ -41,25 +40,9 @@ const providerDefaultBranch = async ({ projectId, repo, gitProvider }) => {
   }
 };
 
-// Create (idempotent) the Intent anchor vertex. Artifacts created by stages are
-// CONTAINS-ed by this vertex; the page reads the intent subgraph from here.
-export const ensureIntentVertex = async ({ g, projectId, intentId, title = '', now }) => {
-  const __ = gremlin.process.statics;
-  await g
-    .V()
-    .has('Intent', 'id', intentId)
-    .fold()
-    .coalesce(__.unfold(), __.addV('Intent').property(cardinality.single, 'id', intentId))
-    .next();
-  await g
-    .V()
-    .has('Intent', 'id', intentId)
-    .property(cardinality.single, 'project_id', projectId)
-    .property(cardinality.single, 'title', title)
-    .property(cardinality.single, 'created_at', now)
-    .next();
-  return { intentId };
-};
+// The Intent anchor helper lives with the engine's other graph operations;
+// re-exported for the local harnesses that seed an intent directly.
+export { ensureIntentVertex } from '../../shared/engine-graph-ops.js';
 
 export const initWs = async (
   {
@@ -72,6 +55,7 @@ export const initWs = async (
     baseBranches,
     gitProvider,
     repoProviders = null,
+    sparseCheckout = null,
     gitAuthor = null,
     title,
     workflowId,
@@ -84,13 +68,13 @@ export const initWs = async (
 ) => {
   const {
     store,
-    openGraph,
     checkoutRepos,
     workspaceDir,
     broadcast = async () => {},
     clock = () => new Date().toISOString(),
     pushBranch = defaultPushBranch,
     remoteBranchExists = defaultRemoteBranchExists,
+    remoteHasBranches = defaultRemoteHasBranches,
     seedInitialCommit = defaultSeedInitialCommit,
     resolveDefaultBranch = providerDefaultBranch,
     resolveGitCommitter = defaultResolveGitCommitter,
@@ -107,6 +91,7 @@ export const initWs = async (
       baseBranches,
       gitProvider,
       repoProviders,
+      sparseCheckout,
       projectId,
       executionId,
       workspaceDir,
@@ -155,6 +140,9 @@ export const initWs = async (
   // this makes BASE (not the intent branch) the default, mirroring a normal
   // repo. Field incident (jeromevdl/chess-analyzer): seeding on the intent
   // branch made IT the default branch. No-op for a repo that already has history.
+  // An unborn HEAD alone is not proof of an empty remote — a clone killed
+  // during its fetch leaves one too — so seeding is gated on `ls-remote
+  // --heads` reporting no branch at all.
   //
   // Skip when the branch ALREADY exists remotely: a rewind/retry re-init may run
   // after lanes advanced the branch, and re-pushing the base-HEAD local ref over
@@ -180,7 +168,12 @@ export const initWs = async (
       const base =
         baseBranches?.[r.repo] ??
         baseBranch ??
-        (await resolveDefaultBranch({ projectId, repo: r.repo, gitProvider: provider })) ??
+        (await resolveDefaultBranch({
+          projectId,
+          executionId,
+          repo: r.repo,
+          gitProvider: provider,
+        })) ??
         'main';
       const committer = await resolveGitCommitter({
         executionId,
@@ -194,6 +187,23 @@ export const initWs = async (
         baseBranch: base,
         author: gitAuthor,
         committer,
+        // Consulted only when the checkout has no commit. An unborn HEAD is a
+        // genuinely empty repository only when the remote has no branch: a
+        // clone interrupted during its fetch also leaves one, and seeding
+        // there would push a history unrelated to the repository.
+        remoteIsEmpty: async () => {
+          const remote = await remoteHasBranches({
+            dir: r.targetDir,
+            repo: r.repo,
+            gitProvider: provider,
+            projectId,
+            executionId,
+          }).catch((e) => ({ exists: null, detail: e?.message }));
+          return {
+            empty: remote.exists === null ? null : !remote.exists,
+            ...(remote.detail ? { detail: remote.detail } : {}),
+          };
+        },
       }).catch((e) => ({ seeded: false, reason: 'seed_crashed', detail: e?.message }));
       if (seed.seeded === false && seed.reason !== 'not_empty') {
         pushFailures.push(
@@ -259,13 +269,13 @@ export const initWs = async (
   // 2. Create the Intent anchor in Neptune. Close the connection once done —
   // the graph is only needed here, and the long-lived session process would
   // otherwise leak this fd (see closeGraphSource / the EMFILE fix).
-  const g = await openGraph();
+  const graph = await engineGraphOpener({ ...deps, clock })({ projectId, intentId, executionId });
   try {
-    await ensureIntentVertex({ g, projectId, intentId, title: title ?? '', now });
+    await graph.ensureIntent({ title: title ?? '' });
   } catch (e) {
     return { ok: false, reason: 'intent_vertex_failed', detail: e.message };
   } finally {
-    await closeGraphSource(g);
+    await closeEngineGraph(graph);
   }
 
   // 3. Seed the execution state (idempotent — a re-init keeps the existing row).
@@ -309,5 +319,11 @@ export const initWs = async (
     repos: checkedOut.map((r) => r.repo),
   }).catch(() => {});
 
-  return { ok: true, intentId, executionId, repos: checkedOut.map((r) => r.repo) };
+  return {
+    ok: true,
+    intentId,
+    executionId,
+    repos: checkedOut.map((r) => r.repo),
+    gateAttachments: true,
+  };
 };
