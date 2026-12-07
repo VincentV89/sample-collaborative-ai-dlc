@@ -65,12 +65,20 @@ describe('agentcore IAM role policy', () => {
       'agentcore_deny_gateway_grant_retirements',
       'agentcore_invoke_engine_data',
       'agentcore_invoke_mcp_gateway',
+      'aws_test_infrastructure',
     ]);
     expect(actionsOf(others.agentcore_invoke_mcp_gateway)).toEqual([
       'Allow bedrock-agentcore:InvokeGateway',
     ]);
     expect(actionsOf(others.agentcore_invoke_engine_data)).toEqual(['Allow lambda:InvokeFunction']);
     expect(actionsOf(others.agentcore_deny_gateway_grant_retirements)).toEqual(['Deny dynamodb:*']);
+    const awsTest = others.aws_test_infrastructure;
+    expect(actionsOf(awsTest)).toEqual(['Allow sts:AssumeRole']);
+    expect(awsTest).toMatch(/count\s*=\s*length\(var\.aws_test_role_arns\) > 0 \? 1 : 0/);
+    expect(awsTest).toMatch(/Resource\s*=\s*sort\(tolist\(var\.aws_test_role_arns\)\)/);
+    expect(block(await read('variables.tf'), 'variable "aws_test_role_arns"')).toMatch(
+      /default\s*=\s*\[\]/,
+    );
     for (const body of Object.values(others)) {
       expect(body).not.toContain('source_control_function_arn,');
       expect(body).not.toMatch(/function:\*|lambda:\*/);
