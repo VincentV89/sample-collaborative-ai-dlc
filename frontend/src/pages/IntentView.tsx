@@ -410,7 +410,15 @@ export default function IntentView() {
         : null
     : null;
   const workPath = `/space/${projectId}/intent/${intentId}`;
+  const retryFailedUnits = isFailed && detail.canRetryFailedUnits;
   const recoveryActions = {
+    retryFailedUnits: retryFailedUnits
+      ? {
+          pending: repairing,
+          disabled: !canRepair || repairing,
+          onClick: () => setConfirmRepair(true),
+        }
+      : undefined,
     restartFromStage: failedStage
       ? {
           stageId: failedStage.stageId,
@@ -815,11 +823,13 @@ export default function IntentView() {
       >
         <AlertDialogContent onCloseAutoFocus={returnFocusAfterRepair}>
           <AlertDialogHeader>
-            <AlertDialogTitle>Repair the stuck units?</AlertDialogTitle>
+            <AlertDialogTitle>
+              {retryFailedUnits ? 'Retry failed units?' : 'Repair the stuck units?'}
+            </AlertDialogTitle>
             <AlertDialogDescription>
-              Finished units are kept. The unfinished units stop, their draft pull requests and
-              in-progress documents are discarded, and they start again from the beginning of this
-              round.
+              {retryFailedUnits
+                ? 'Merged units and completed stages are kept. Failed stages are retried, and blocked units can continue as their dependencies merge.'
+                : 'Finished units are kept. The unfinished units stop, their draft pull requests and in-progress documents are discarded, and they start again from the beginning of this round.'}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -831,7 +841,7 @@ export default function IntentView() {
                 void handleRepair();
               }}
             >
-              {repairing ? 'Repairing…' : 'Repair units'}
+              {repairing ? 'Repairing…' : retryFailedUnits ? 'Retry failed units' : 'Repair units'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

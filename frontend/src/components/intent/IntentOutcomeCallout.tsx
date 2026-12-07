@@ -56,6 +56,7 @@ export interface IntentOutcomeAction {
 export interface IntentOutcomeActions {
   /** Rewind to `stageId`; the line, the button and its confirmation name that stage. */
   restartFromStage?: IntentOutcomeAction & { stageId: string };
+  retryFailedUnits?: IntentOutcomeAction;
   /** Run the plan again from the beginning. */
   startAgain?: IntentOutcomeAction;
   /** Re-send a recorded answer whose callback failed (`intent.resumeRequired`). */
@@ -368,7 +369,11 @@ export function IntentOutcomeCallout({
   // Restart from the stage when the caller allows it, else the whole workflow.
   const restartStage = actions.restartFromStage;
   const restartAction = () =>
-    restartStage ? (
+    actions.retryFailedUnits ? (
+      <ActionButton action={actions.retryFailedUnits} variant="default" icon={RotateCcw}>
+        Retry failed units
+      </ActionButton>
+    ) : restartStage ? (
       <ActionButton
         action={restartStage}
         variant="default"

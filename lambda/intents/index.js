@@ -5667,12 +5667,34 @@ const handleRetryDelivery = async ({ g, body, projectId, intentId, sub, response
   }
 };
 
+const failedUnitRetrySection = ({ meta, unitPlan, units }) => {
+  if (meta?.status !== 'FAILED' || !unitPlan?.units?.length) return null;
+  const reason = meta.failureReason ?? '';
+  // Old autonomous runs stored the section number in the failure message.
+  const legacy = /^autonomous_section_failed: Section (\d+) has unresolved units:/.exec(reason);
+  if (
+    !legacy &&
+    meta.failure?.code !== 'section_incomplete' &&
+    !reason.startsWith('section_incomplete:')
+  )
+    return null;
+  const indexes = new Set(
+    activePlanUnits(unitPlan, units)
+      .filter((unit) => unit.state === 'FAILED' && !hasUnitSkipDecision(unit, unitPlan))
+      .map((unit) => unit.sectionIndex)
+      .filter((index) => index != null && Number.isInteger(Number(index)))
+      .map(Number),
+  );
+  if (legacy) {
+    const section = Number(legacy[1]);
+    return indexes.has(section) ? section : null;
+  }
+  return indexes.size === 1 ? [...indexes][0] : null;
+};
+
 // POST /projects/{projectId}/intents/{intentId}/repair
-// Recover a parallel section whose stage callbacks became orphaned. This is
-// intentionally narrower than rewind: merged units remain merged, pending
-// dependents remain pending, and every active lane in the affected section
-// is replayed from the section start so a sibling that consumed the wrong
-// gate answer cannot be integrated.
+// Recover orphaned lane callbacks or retry failed units. Reuse the section
+// scheduler, keeping merged units and successful stage attempts.
 const handleRepairIntent = async ({ event, projectId, intentId, g, response, role }) => {
   const meta = await store.getExecution(intentId, { consistentRead: true });
   if (!meta || meta.projectId !== projectId) {
@@ -5858,9 +5880,11 @@ const handleRepairIntent = async ({ event, projectId, intentId, g, response, rol
           pr.number != null,
       ),
   );
-  if (!recorded && orphaned.length === 0 && prUnits.length === 0) {
+  const retrySectionIndex = failedUnitRetrySection(records);
+  if (!recorded && retrySectionIndex === null && orphaned.length === 0 && prUnits.length === 0) {
     return response(409, {
-      error: 'No orphaned parallel lane waits or recoverable PR reviews were detected',
+      error:
+        'No failed parallel section, orphaned lane waits, or recoverable PR reviews were detected',
       code: 'repair_not_needed',
     });
   }
@@ -5878,12 +5902,15 @@ const handleRepairIntent = async ({ event, projectId, intentId, g, response, rol
       [
         ...orphaned.map((stage) => stage.sectionIndex),
         ...prUnits.map((unit) => unit.sectionIndex),
-      ].filter((index) => index !== null && index !== undefined && Number.isInteger(Number(index))),
+        retrySectionIndex,
+      ]
+        .filter((index) => index !== null && index !== undefined && Number.isInteger(Number(index)))
+        .map(Number),
     ),
   ];
   if (!recorded && sectionIndexes.length !== 1) {
     return response(409, {
-      error: 'Repair currently requires all orphaned lanes to belong to one section',
+      error: 'Recovery requires all affected units to belong to one section',
       sections: sectionIndexes,
     });
   }
@@ -5903,7 +5930,9 @@ const handleRepairIntent = async ({ event, projectId, intentId, g, response, rol
     (unit) =>
       Number(unit.sectionIndex) === sectionIndex &&
       !hasUnitSkipDecision(unit, records.unitPlan) &&
-      repairableStates.has(unit.state),
+      (retrySectionIndex !== null
+        ? unit.state === 'FAILED' || unit.state === 'BLOCKED'
+        : repairableStates.has(unit.state)),
   );
   const repairSlugs = recorded
     ? [...recorded.laneSlugs]
@@ -6047,6 +6076,7 @@ const handleRepairIntent = async ({ event, projectId, intentId, g, response, rol
       projectId,
       status: 'FAILED',
       fromStatus: meta.status,
+      ifOrchestratorRunId: meta.orchestratorRunId,
       startedAt: meta.startedAt,
       pendingHumanTaskId: null,
       resumeRequired: null,
@@ -7377,6 +7407,13 @@ const handleGetIntent = async ({ event, projectId, intentId, g, response }) => {
     // + the live UNIT lane rows, so the UI can render the lane board and
     // attribute per-unit stage instances. Both null/empty pre-promotion.
     unitCompletion: completion,
+    canRetryFailedUnits:
+      failedUnitRetrySection(records) !== null ||
+      Boolean(
+        records.meta.status === 'FAILED' &&
+        records.meta.repairRelaunch?.retiredRunId &&
+        records.meta.repairRelaunch.retiredRunId === records.meta.orchestratorRunId,
+      ),
     unitPlan: mapUnitPlan(records.unitPlan),
     delivery: deliveryView(records.meta, recordedPullRequests(records, pullRequests)),
     units: (records.units ?? []).map(mapUnit),
