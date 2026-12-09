@@ -13,11 +13,16 @@ FROM public.ecr.aws/docker/library/node:24.22.3-trixie-slim@sha256:af02d57b57719
 # Base tools: git (workspace checkout), curl/unzip/xz (CLI and managed-tool
 # archives), jq, procps, bubblewrap/socat/ripgrep/util-linux (SRT),
 # python3 (bare-`python`/`python3` MCP servers; `python`→`python3` symlink so
-# both resolve — uv/uvx manage their own Python separately).
+# both resolve — uv/uvx manage their own Python separately), AWS CLI for shell
+# commands, and Chromium with fonts for headless browser tests.
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
-    && apt-get install -y --no-install-recommends ca-certificates git curl unzip xz-utils jq procps python3 bubblewrap socat ripgrep util-linux \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates git curl unzip xz-utils jq procps python3 bubblewrap socat ripgrep util-linux \
+        awscli chromium chromium-sandbox fonts-liberation \
     && ln -sf /usr/bin/python3 /usr/local/bin/python \
+    && aws --version \
+    && chromium --version \
     && rm -rf /var/lib/apt/lists/*
 
 # Agent CLIs — installed for all supported drivers; selectCli picks what's
