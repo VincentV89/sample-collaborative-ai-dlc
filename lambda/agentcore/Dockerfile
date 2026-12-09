@@ -117,6 +117,13 @@ RUN if [ "$TARGETARCH" = "amd64" ]; then arch=x86_64 sha="$UV_SHA256_AMD64"; els
     && uv --version | grep -F "uv ${UV_VERSION}" \
     && rm -rf "/tmp/uv-${arch}-unknown-linux-gnu" /tmp/uv.tar.gz
 
+# Provide a versioned interpreter for projects that target Python 3.12.
+# The Debian interpreter remains available for system tooling.
+ARG PYTHON_312_VERSION=3.12.16
+RUN UV_PYTHON_INSTALL_DIR=/opt/aidlc-python UV_PYTHON_BIN_DIR=/usr/local/bin \
+        uv --no-cache python install "${PYTHON_312_VERSION}" \
+    && python3.12 --version | grep -Fx "Python ${PYTHON_312_VERSION}"
+
 # MarkItDown — agents can extract PDF, DOCX, and XLSX content on demand with
 # one CLI. Keep its format dependencies isolated from system Python and omit
 # the optional cloud, audio, and other document converters.
